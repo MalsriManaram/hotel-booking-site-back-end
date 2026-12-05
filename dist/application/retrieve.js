@@ -110,9 +110,15 @@ const retrieve = async (req, res, next) => {
             res.status(200).json(sortHotelResults(baseResults, String(sortBy || "")));
             return;
         }
+        // Only run neural vector search when the guest typed free text.
+        // Pure filter changes (price, rating, location) skip the embedding call.
+        const semanticText = [rawNaturalQuery, description]
+            .filter(Boolean)
+            .join(" ")
+            .trim();
         // Priority 1: Google Gemini API Free Tier Neural Vector Search (gemini-embedding-001)
         const vectorScores = new Map();
-        if ((0, gemini_1.isGeminiConfigured)() && combinedText.length > 0) {
+        if ((0, gemini_1.isGeminiConfigured)() && semanticText.length > 0) {
             try {
                 const [queryVec, hotelVecMap] = await Promise.all([
                     (0, gemini_1.embedTextWithGemini)(combinedText, "RETRIEVAL_QUERY"),
@@ -132,7 +138,7 @@ const retrieve = async (req, res, next) => {
                 console.warn("Gemini embedding search fallback triggered:", geminiErr?.message ?? geminiErr);
             }
         }
-        else if (process.env.HUGGINGFACE_API_KEY && combinedText.length > 0) {
+        else if (process.env.HUGGINGFACE_API_KEY && semanticText.length > 0) {
             // Priority 2: Legacy Hugging Face + Atlas Vector Search
             try {
                 const embeddingsModel = new hf_1.HuggingFaceInferenceEmbeddings({
@@ -168,9 +174,8 @@ const retrieve = async (req, res, next) => {
                 return false;
             if (effectiveMinPrice && hotel.price < effectiveMinPrice)
                 return false;
-            if (effectiveMinRating &&
-                hotel.rating > 0 &&
-                hotel.rating < effectiveMinRating) {
+            // Unrated (new) hotels are excluded once a minimum rating is requested
+            if (effectiveMinRating && (Number(hotel.rating) || 0) < effectiveMinRating) {
                 return false;
             }
             if (requestedAmenities.length > 0) {

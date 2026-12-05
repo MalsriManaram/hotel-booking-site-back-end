@@ -121,9 +121,16 @@ export const retrieve = async (
       return;
     }
 
+    // Only run neural vector search when the guest typed free text.
+    // Pure filter changes (price, rating, location) skip the embedding call.
+    const semanticText = [rawNaturalQuery, description]
+      .filter(Boolean)
+      .join(" ")
+      .trim();
+
     // Priority 1: Google Gemini API Free Tier Neural Vector Search (gemini-embedding-001)
     const vectorScores = new Map<string, number>();
-    if (isGeminiConfigured() && combinedText.length > 0) {
+    if (isGeminiConfigured() && semanticText.length > 0) {
       try {
         const [queryVec, hotelVecMap] = await Promise.all([
           embedTextWithGemini(combinedText, "RETRIEVAL_QUERY"),
@@ -145,7 +152,7 @@ export const retrieve = async (
           geminiErr?.message ?? geminiErr
         );
       }
-    } else if (process.env.HUGGINGFACE_API_KEY && combinedText.length > 0) {
+    } else if (process.env.HUGGINGFACE_API_KEY && semanticText.length > 0) {
       // Priority 2: Legacy Hugging Face + Atlas Vector Search
       try {
         const embeddingsModel = new HuggingFaceInferenceEmbeddings({
@@ -186,11 +193,8 @@ export const retrieve = async (
         }
         if (effectiveMaxPrice && hotel.price > effectiveMaxPrice) return false;
         if (effectiveMinPrice && hotel.price < effectiveMinPrice) return false;
-        if (
-          effectiveMinRating &&
-          hotel.rating > 0 &&
-          hotel.rating < effectiveMinRating
-        ) {
+        // Unrated (new) hotels are excluded once a minimum rating is requested
+        if (effectiveMinRating && (Number(hotel.rating) || 0) < effectiveMinRating) {
           return false;
         }
         if (requestedAmenities.length > 0) {
