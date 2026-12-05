@@ -11,6 +11,9 @@ import bookingRouter from "./api/booking";
 import contactRouter from "./api/contact";
 import reviewRouter from "./api/review";
 import wishlistRouter from "./api/wishlist";
+import offerRouter from "./api/offer";
+import faqRouter from "./api/faq";
+import destinationRouter from "./api/destination";
 
 const app = express();
 
@@ -54,6 +57,9 @@ app.use("/api/bookings", bookingRouter);
 app.use("/api/contacts", contactRouter);
 app.use("/api/reviews", reviewRouter);
 app.use("/api/wishlists", wishlistRouter);
+app.use("/api/offers", offerRouter);
+app.use("/api/faqs", faqRouter);
+app.use("/api/destinations", destinationRouter);
 
 app.use(GlobalErrorHandlingMiddleware);
 connectDB();

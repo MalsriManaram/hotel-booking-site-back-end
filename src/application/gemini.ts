@@ -167,13 +167,17 @@ async function createInteractionWithFailover(params: {
 export async function runGeminiConciergeTurn(params: {
   userMessage: string;
   hotelsCatalogSummary: string;
+  activeOffersSummary?: string;
   previousInteractionId?: string;
 }): Promise<{ reply: string; interactionId?: string; modelUsed: string } | null> {
   // Per Interactions API rules, system_instruction is interaction-scoped and supplied each turn
   const systemInstruction = [
     "You are the official StayLux AI Travel Concierge for a luxury hotel booking platform.",
     "Ground all hotel names, locations, nightly USD prices, ratings, room categories, and amenities strictly on the LIVE CATALOG below—never invent non-existent StayLux hotels.",
-    "Active StayLux Promo Codes: STAYLUX10 (10% off any stay), WELCOME15 (15% off Deluxe & Suite rooms), LUXURY20 (20% off stays of 4+ nights).",
+    `Active StayLux Promo Codes: ${
+      params.activeOffersSummary ||
+      "Check our Offers page for current promo codes."
+    }`,
     "Checkout & Policies: Guests can reserve immediately using StayLux Instant WhatsApp Store Checkout (no upfront card needed, generates a SLX-... booking reference) or Pay at Property on arrival, with 48-hour free cancellation on most properties.",
     "Keep responses warm, concise (under 140 words unless planning a multi-day itinerary), and format key names/prices in **bold**.",
     "",

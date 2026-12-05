@@ -46,55 +46,72 @@ const not_found_error_1 = __importDefault(require("../domain/errors/not-found-er
 const forbidden_error_1 = __importDefault(require("../domain/errors/forbidden-error"));
 const authorization_middleware_1 = require("../api/middlewares/authorization-middleware");
 const contact_1 = require("./contact");
+const Offer_1 = __importDefault(require("../infrastructure/schemas/Offer"));
+const offer_1 = require("./offer");
 const WHATSAPP_STORE_NUMBER = (process.env.WHATSAPP_STORE_NUMBER || "94771231234").replace(/[^0-9]/g, "");
-function evaluatePromoCode(codeRaw, subtotal, roomType, nights) {
+async function evaluatePromoCode(codeRaw, subtotal, roomType, nights) {
     const code = (codeRaw || "").trim().toUpperCase();
     if (!code) {
         return { valid: false, code: "", discountPercent: 0, discountAmount: 0 };
     }
-    if (code === "STAYLUX10") {
-        const discountAmount = Math.round(subtotal * 0.1 * 100) / 100;
-        return { valid: true, code, discountPercent: 10, discountAmount };
+    await (0, offer_1.ensureDefaultOffers)();
+    const offer = await Offer_1.default.findOne({ code });
+    if (!offer || !offer.isActive) {
+        return {
+            valid: false,
+            code,
+            discountPercent: 0,
+            discountAmount: 0,
+            reason: "Invalid or inactive promo code.",
+        };
     }
-    if (code === "WELCOME15") {
-        const r = roomType.toLowerCase();
-        if (r !== "deluxe" && r !== "suite") {
+    if (offer.validUntil && new Date(offer.validUntil) < new Date()) {
+        return {
+            valid: false,
+            code,
+            discountPercent: 0,
+            discountAmount: 0,
+            reason: `Promo code ${code} has expired.`,
+        };
+    }
+    if (offer.maxUses && offer.maxUses > 0 && offer.usedCount >= offer.maxUses) {
+        return {
+            valid: false,
+            code,
+            discountPercent: 0,
+            discountAmount: 0,
+            reason: `Promo code ${code} has reached its redemption limit.`,
+        };
+    }
+    if (offer.minNights && nights < offer.minNights) {
+        return {
+            valid: false,
+            code,
+            discountPercent: 0,
+            discountAmount: 0,
+            reason: `${code} requires a stay of at least ${offer.minNights} nights.`,
+        };
+    }
+    if (offer.allowedRoomTypes && offer.allowedRoomTypes.length > 0) {
+        const allowed = offer.allowedRoomTypes.map((r) => r.toLowerCase());
+        if (!allowed.includes(roomType.toLowerCase())) {
             return {
                 valid: false,
                 code,
                 discountPercent: 0,
                 discountAmount: 0,
-                reason: "WELCOME15 applies to Deluxe and Suite room types only.",
+                reason: `${code} applies only to: ${offer.allowedRoomTypes.join(", ")} rooms.`,
             };
         }
-        const discountAmount = Math.round(subtotal * 0.15 * 100) / 100;
-        return { valid: true, code, discountPercent: 15, discountAmount };
     }
-    if (code === "LUXURY20") {
-        if (nights < 4) {
-            return {
-                valid: false,
-                code,
-                discountPercent: 0,
-                discountAmount: 0,
-                reason: "LUXURY20 requires a stay of at least 4 nights.",
-            };
-        }
-        const discountAmount = Math.round(subtotal * 0.2 * 100) / 100;
-        return { valid: true, code, discountPercent: 20, discountAmount };
-    }
-    return {
-        valid: false,
-        code,
-        discountPercent: 0,
-        discountAmount: 0,
-        reason: "Invalid or expired promo code.",
-    };
+    const discountPercent = Number(offer.discountPercent) || 0;
+    const discountAmount = Math.round(((subtotal * discountPercent) / 100) * 100) / 100;
+    return { valid: true, code, discountPercent, discountAmount };
 }
 const validatePromoEndpoint = async (req, res, next) => {
     try {
         const { promoCode, subtotal = 0, roomType = "single", nights = 1 } = req.body;
-        const evaluation = evaluatePromoCode(String(promoCode || ""), Number(subtotal) || 0, String(roomType || "single"), Number(nights) || 1);
+        const evaluation = await evaluatePromoCode(String(promoCode || ""), Number(subtotal) || 0, String(roomType || "single"), Number(nights) || 1);
         if (!evaluation.valid) {
             res.status(400).json({
                 valid: false,
@@ -243,7 +260,7 @@ const createBooking = async (req, res, next) => {
             cursor.setDate(cursor.getDate() + 1);
         }
         const subtotal = nights * Number(matchedRoom.price || hotel.price);
-        const promoEval = evaluatePromoCode(data.promoCode || "", subtotal, normalizedRoomKey, nights);
+        const promoEval = await evaluatePromoCode(data.promoCode || "", subtotal, normalizedRoomKey, nights);
         if (data.promoCode && !promoEval.valid) {
             throw new validation_error_1.default(promoEval.reason || "Invalid promo code");
         }
@@ -293,6 +310,9 @@ const createBooking = async (req, res, next) => {
             whatsappOrderUrl,
             status: "Ongoing",
         });
+        if (promoEval.valid && promoEval.code) {
+            Offer_1.default.updateOne({ code: promoEval.code }, { $inc: { usedCount: 1 } }).catch(() => { });
+        }
         // Non-blocking confirmation email
         sendBookingEmail({
             to: data.email,

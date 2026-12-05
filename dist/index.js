@@ -14,6 +14,9 @@ const booking_1 = __importDefault(require("./api/booking"));
 const contact_1 = __importDefault(require("./api/contact"));
 const review_1 = __importDefault(require("./api/review"));
 const wishlist_1 = __importDefault(require("./api/wishlist"));
+const offer_1 = __importDefault(require("./api/offer"));
+const faq_1 = __importDefault(require("./api/faq"));
+const destination_1 = __importDefault(require("./api/destination"));
 const app = (0, express_1.default)();
 const allowedOrigins = [
     "https://staylux-hotel-booking-system-malsri.netlify.app",
@@ -48,6 +51,9 @@ app.use("/api/bookings", booking_1.default);
 app.use("/api/contacts", contact_1.default);
 app.use("/api/reviews", review_1.default);
 app.use("/api/wishlists", wishlist_1.default);
+app.use("/api/offers", offer_1.default);
+app.use("/api/faqs", faq_1.default);
+app.use("/api/destinations", destination_1.default);
 app.use(global_error_handling_middleware_1.default);
 (0, db_1.default)();
 const PORT = process.env.PORT || 8000;

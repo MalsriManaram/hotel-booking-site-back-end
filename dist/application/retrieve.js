@@ -45,6 +45,9 @@ const mongodb_1 = require("@langchain/mongodb");
 const nlp_search_1 = require("./nlp-search");
 const embedding_1 = require("./embedding");
 const gemini_1 = require("./gemini");
+const offer_1 = require("./offer");
+const Destination_1 = __importDefault(require("../infrastructure/schemas/Destination"));
+const destination_1 = require("./destination");
 const retrieve = async (req, res, next) => {
     try {
         const { query: rawNaturalQuery, description, rating, location, price, minPrice, amenities, checkIn, checkOut, sortBy, } = req.query;
@@ -300,9 +303,19 @@ const conciergeChat = async (req, res, next) => {
             res.status(400).json({ message: "Message is required" });
             return;
         }
-        const hotelDocs = await Hotel_1.default.find({});
+        const [hotelDocs, activeOffers] = await Promise.all([
+            Hotel_1.default.find({}),
+            (0, offer_1.findActiveOffers)().catch(() => []),
+        ]);
         const hotels = hotelDocs.map(Hotel_1.normalizeHotelDoc);
         const recommendedHotels = selectRelevantHotelsForMessage(userMessage, hotels);
+        const activeOffersSummary = activeOffers.length > 0
+            ? activeOffers
+                .map((o) => `${o.code} (${o.discountPercent}% off${o.minNights > 1 ? `, ${o.minNights}+ nights` : ""}${o.allowedRoomTypes?.length
+                ? `, ${o.allowedRoomTypes.join("/")} rooms`
+                : ""})`)
+                .join(", ")
+            : "No active promo codes at the moment.";
         // Priority 1: Google Gemini Free Tier (gemini-3.8-flash via Interactions API)
         if ((0, gemini_1.isGeminiConfigured)()) {
             try {
@@ -312,6 +325,7 @@ const conciergeChat = async (req, res, next) => {
                 const geminiTurn = await (0, gemini_1.runGeminiConciergeTurn)({
                     userMessage,
                     hotelsCatalogSummary: catalogSummary,
+                    activeOffersSummary,
                     previousInteractionId,
                 });
                 if (geminiTurn) {
@@ -333,8 +347,13 @@ const conciergeChat = async (req, res, next) => {
         const knownLocations = hotels.map((h) => h.location).filter(Boolean);
         const parsed = (0, nlp_search_1.parseNaturalLanguageHotelQuery)(userMessage, knownLocations);
         if (/promo|discount|coupon|code|offer|deal/i.test(lower)) {
+            const offerLines = activeOffers.length > 0
+                ? activeOffers
+                    .map((o) => `• **${o.code}** — ${o.discountPercent}% off (${o.subtitle || o.title})`)
+                    .join("\n")
+                : "There are no active promo codes right now—check back on our Offers page soon!";
             res.status(200).json({
-                reply: "Here are StayLux's active promo codes you can apply inside the Booking Dialog:\n• **STAYLUX10** — 10% off any room reservation\n• **WELCOME15** — 15% off Deluxe & Suite stays\n• **LUXURY20** — 20% off stays of 4 or more nights!",
+                reply: `Here are StayLux's current active promo codes you can apply inside the Booking Dialog:\n${offerLines}`,
                 provider: "local-fallback",
                 recommendedHotels: hotels.slice(0, 2),
             });
@@ -349,6 +368,22 @@ const conciergeChat = async (req, res, next) => {
             return;
         }
         if (/itinerary|plan|things to do|trip|schedule|days in/i.test(lower)) {
+            await (0, destination_1.ensureDefaultDestinations)().catch(() => { });
+            const dbDestinations = await Destination_1.default.find({ isActive: true }).catch(() => []);
+            const matchedDest = dbDestinations.find((d) => lower.includes(d.city.toLowerCase().split(" ")[0]) ||
+                lower.includes(d.country.toLowerCase()));
+            if (matchedDest && matchedDest.highlights?.length > 0) {
+                const cityHotels = hotels.filter((h) => h.location.toLowerCase().includes(matchedDest.city.toLowerCase().split(" ")[0]) ||
+                    h.location.toLowerCase().includes(matchedDest.filterKey.toLowerCase()));
+                res.status(200).json({
+                    reply: `Here is our curated luxury **${matchedDest.city}** itinerary:\n\n${matchedDest.highlights
+                        .map((line, i) => `• **Day ${i + 1}:** ${line}`)
+                        .join("\n")}\n\nRecommended StayLux properties in ${matchedDest.city}:`,
+                    provider: "local-fallback",
+                    recommendedHotels: cityHotels.slice(0, 2),
+                });
+                return;
+            }
             const matchedCity = Object.keys(CITY_ITINERARIES).find((city) => lower.includes(city));
             if (matchedCity) {
                 const cityHotels = hotels.filter((h) => h.location.toLowerCase().includes(matchedCity));

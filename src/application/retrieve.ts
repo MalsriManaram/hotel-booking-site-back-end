@@ -16,6 +16,9 @@ import {
   runGeminiConciergeTurn,
   vectorCosineSimilarity,
 } from "./gemini";
+import { findActiveOffers } from "./offer";
+import Destination from "../infrastructure/schemas/Destination";
+import { ensureDefaultDestinations } from "./destination";
 
 export const retrieve = async (
   req: Request,
@@ -349,9 +352,28 @@ export const conciergeChat = async (
       return;
     }
 
-    const hotelDocs = await Hotel.find({});
+    const [hotelDocs, activeOffers] = await Promise.all([
+      Hotel.find({}),
+      findActiveOffers().catch(() => []),
+    ]);
     const hotels = hotelDocs.map(normalizeHotelDoc);
     const recommendedHotels = selectRelevantHotelsForMessage(userMessage, hotels);
+
+    const activeOffersSummary =
+      activeOffers.length > 0
+        ? activeOffers
+            .map(
+              (o: any) =>
+                `${o.code} (${o.discountPercent}% off${
+                  o.minNights > 1 ? `, ${o.minNights}+ nights` : ""
+                }${
+                  o.allowedRoomTypes?.length
+                    ? `, ${o.allowedRoomTypes.join("/")} rooms`
+                    : ""
+                })`
+            )
+            .join(", ")
+        : "No active promo codes at the moment.";
 
     // Priority 1: Google Gemini Free Tier (gemini-3.8-flash via Interactions API)
     if (isGeminiConfigured()) {
@@ -372,6 +394,7 @@ export const conciergeChat = async (
         const geminiTurn = await runGeminiConciergeTurn({
           userMessage,
           hotelsCatalogSummary: catalogSummary,
+          activeOffersSummary,
           previousInteractionId,
         });
 
@@ -398,9 +421,17 @@ export const conciergeChat = async (
     const parsed = parseNaturalLanguageHotelQuery(userMessage, knownLocations);
 
     if (/promo|discount|coupon|code|offer|deal/i.test(lower)) {
+      const offerLines =
+        activeOffers.length > 0
+          ? activeOffers
+              .map(
+                (o: any) =>
+                  `• **${o.code}** — ${o.discountPercent}% off (${o.subtitle || o.title})`
+              )
+              .join("\n")
+          : "There are no active promo codes right now—check back on our Offers page soon!";
       res.status(200).json({
-        reply:
-          "Here are StayLux's active promo codes you can apply inside the Booking Dialog:\n• **STAYLUX10** — 10% off any room reservation\n• **WELCOME15** — 15% off Deluxe & Suite stays\n• **LUXURY20** — 20% off stays of 4 or more nights!",
+        reply: `Here are StayLux's current active promo codes you can apply inside the Booking Dialog:\n${offerLines}`,
         provider: "local-fallback",
         recommendedHotels: hotels.slice(0, 2),
       });
@@ -418,6 +449,29 @@ export const conciergeChat = async (
     }
 
     if (/itinerary|plan|things to do|trip|schedule|days in/i.test(lower)) {
+      await ensureDefaultDestinations().catch(() => {});
+      const dbDestinations = await Destination.find({ isActive: true }).catch(() => []);
+      const matchedDest = dbDestinations.find(
+        (d: any) =>
+          lower.includes(d.city.toLowerCase().split(" ")[0]) ||
+          lower.includes(d.country.toLowerCase())
+      );
+      if (matchedDest && matchedDest.highlights?.length > 0) {
+        const cityHotels = hotels.filter(
+          (h) =>
+            h.location.toLowerCase().includes(matchedDest.city.toLowerCase().split(" ")[0]) ||
+            h.location.toLowerCase().includes(matchedDest.filterKey.toLowerCase())
+        );
+        res.status(200).json({
+          reply: `Here is our curated luxury **${matchedDest.city}** itinerary:\n\n${matchedDest.highlights
+            .map((line: string, i: number) => `• **Day ${i + 1}:** ${line}`)
+            .join("\n")}\n\nRecommended StayLux properties in ${matchedDest.city}:`,
+          provider: "local-fallback",
+          recommendedHotels: cityHotels.slice(0, 2),
+        });
+        return;
+      }
+
       const matchedCity = Object.keys(CITY_ITINERARIES).find((city) =>
         lower.includes(city)
       );
