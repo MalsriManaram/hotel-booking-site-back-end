@@ -94,6 +94,10 @@ const hotelSchema = new mongoose.Schema(
       checkOut: { type: String, default: "11:00" },
       freeCancellationHours: { type: Number, default: 48 },
     },
+    coordinates: {
+      lat: { type: Number, default: null },
+      lng: { type: Number, default: null },
+    },
     tags: {
       type: [String],
       default: [],

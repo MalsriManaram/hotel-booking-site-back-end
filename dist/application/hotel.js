@@ -161,13 +161,17 @@ const createHotel = async (req, res, next) => {
         const data = parsed.data;
         const roomTypes = data.roomTypes && data.roomTypes.length > 0
             ? data.roomTypes
-            : (0, Hotel_1.buildDefaultRoomTypes)(data.price);
+            : (0, Hotel_1.buildDefaultRoomTypes)(data.price || 100);
+        // Derive hotel starting price from the lowest room category price so price & roomTypes stay connected
+        const derivedBasePrice = roomTypes.length > 0
+            ? Math.min(...roomTypes.map((r) => Number(r.price) || 0).filter((p) => p > 0))
+            : Number(data.price) || 100;
         const images = data.images && data.images.length > 0
             ? Array.from(new Set([data.image, ...data.images]))
             : [data.image];
         const tags = (0, Hotel_1.inferSmartTags)({
             description: data.description,
-            price: data.price,
+            price: derivedBasePrice,
             amenities: data.amenities,
             tags: data.tags,
         });
@@ -176,13 +180,14 @@ const createHotel = async (req, res, next) => {
             location: data.location,
             image: data.image,
             images,
-            price: data.price,
+            price: derivedBasePrice,
             description: data.description,
             amenities: data.amenities && data.amenities.length > 0
                 ? data.amenities
                 : undefined,
             roomTypes,
             policies: data.policies,
+            coordinates: data.coordinates ?? undefined,
             tags,
         });
         // Non-blocking vector sync
@@ -221,6 +226,14 @@ const updateHotel = async (req, res, next) => {
             throw new not_found_error_1.default("Hotel not found");
         }
         const updatePayload = { ...parsed.data };
+        if (updatePayload.roomTypes && updatePayload.roomTypes.length > 0) {
+            const minRoomPrice = Math.min(...updatePayload.roomTypes
+                .map((r) => Number(r.price) || 0)
+                .filter((p) => p > 0));
+            if (minRoomPrice > 0) {
+                updatePayload.price = minRoomPrice;
+            }
+        }
         if (updatePayload.image && updatePayload.images) {
             updatePayload.images = Array.from(new Set([updatePayload.image, ...updatePayload.images]));
         }
