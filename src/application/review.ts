@@ -248,3 +248,74 @@ export const deleteReview = async (
     next(error);
   }
 };
+
+export const getPartnerReviews = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const userId = (req as any)?.auth?.userId;
+    const myHotels = await Hotel.find({ ownerId: userId }, { _id: 1 });
+    const hotelIds = myHotels.map((h) => h._id);
+
+    if (hotelIds.length === 0) {
+      res.status(200).json({ reviews: [] });
+      return;
+    }
+
+    const reviews = await Review.find({ hotelId: { $in: hotelIds } })
+      .populate({ path: "hotelId", model: "Hotel", select: "name location" })
+      .sort({ createdAt: -1 });
+
+    res.status(200).json({ reviews });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const replyToReview = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const { id } = req.params;
+    const userId = (req as any)?.auth?.userId;
+    const adminAllowed = await checkIsAdminRequest(req);
+    const text = String(req.body?.text || "").trim();
+
+    if (text.length < 2) {
+      throw new ValidationError("Reply text must be at least 2 characters");
+    }
+    if (text.length > 1000) {
+      throw new ValidationError("Reply text must be 1000 characters or fewer");
+    }
+
+    const review: any = await Review.findById(id).populate({
+      path: "hotelId",
+      model: "Hotel",
+      select: "ownerId name",
+    });
+    if (!review) {
+      throw new NotFoundError("Review not found");
+    }
+
+    if (!adminAllowed && review.hotelId?.ownerId !== userId) {
+      throw new ForbiddenError(
+        "You can only reply to guest reviews for your own hotels"
+      );
+    }
+
+    review.hotelReply = {
+      text,
+      repliedAt: new Date(),
+      repliedBy: userId,
+    };
+    await review.save();
+
+    res.status(200).json({ message: "Reply posted", review });
+  } catch (error) {
+    next(error);
+  }
+};

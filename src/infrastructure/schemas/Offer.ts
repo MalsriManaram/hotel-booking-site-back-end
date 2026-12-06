@@ -57,6 +57,27 @@ const offerSchema = new mongoose.Schema(
       enum: ["obsidian", "gold", "charcoal"],
       default: "obsidian",
     },
+    scope: {
+      type: String,
+      enum: ["platform", "hotel"],
+      default: "platform",
+      index: true,
+    },
+    hotelId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Hotel",
+      default: null,
+      index: true,
+    },
+    createdBy: {
+      type: String,
+      default: null,
+    },
+    fundedBy: {
+      type: String,
+      enum: ["platform", "hotel"],
+      default: "platform",
+    },
   },
   { timestamps: true }
 );

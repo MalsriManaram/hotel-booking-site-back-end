@@ -1,6 +1,16 @@
 import { Request, Response, NextFunction } from "express";
-import Hotel, { normalizeHotelDoc } from "../infrastructure/schemas/Hotel";
+import Hotel, {
+  PUBLIC_HOTEL_FILTER,
+  normalizeHotelDoc,
+} from "../infrastructure/schemas/Hotel";
 import Booking from "../infrastructure/schemas/Booking";
+import RoomBlock from "../infrastructure/schemas/RoomBlock";
+import {
+  INACTIVE_BOOKING_STATUSES,
+  findMatchingRoomType,
+  startOfDay,
+  toDateKey,
+} from "./availability";
 import mongoose from "mongoose";
 import { HuggingFaceInferenceEmbeddings } from "@langchain/community/embeddings/hf";
 import { MongoDBAtlasVectorSearch } from "@langchain/mongodb";
@@ -39,7 +49,7 @@ export const retrieve = async (
       sortBy,
     } = req.query;
 
-    const allHotelDocs = await Hotel.find({});
+    const allHotelDocs = await Hotel.find(PUBLIC_HOTEL_FILTER);
     const allHotels = allHotelDocs.map(normalizeHotelDoc);
 
     const combinedText = [
@@ -85,31 +95,99 @@ export const retrieve = async (
       ...parsed.amenities,
     ];
 
-    // Optional date-range availability filtering
+    // Optional date-range availability filtering (accurate per-night, per-room-category + manual blocks)
     const unavailableHotelIds = new Set<string>();
     if (checkIn && checkOut) {
-      const start = new Date(String(checkIn));
-      const end = new Date(String(checkOut));
+      const start = startOfDay(String(checkIn));
+      const end = startOfDay(String(checkOut));
       if (!isNaN(start.getTime()) && !isNaN(end.getTime()) && end > start) {
-        const overlapping = await Booking.find({
-          status: { $ne: "Canceled" },
-          arrivalDate: { $lt: end },
-          departureDate: { $gt: start },
-        });
-        const countsByHotel: Record<string, number> = {};
-        for (const b of overlapping) {
+        const [overlapping, blocks] = await Promise.all([
+          Booking.find({
+            status: { $nin: INACTIVE_BOOKING_STATUSES },
+            arrivalDate: { $lt: end },
+            departureDate: { $gt: start },
+          }),
+          RoomBlock.find({
+            startDate: { $lte: end },
+            endDate: { $gte: start },
+          }),
+        ]);
+
+        const bookingsByHotel = new Map<string, any[]>();
+        for (const b of overlapping as any[]) {
           const hid = String(b.hotelId);
-          countsByHotel[hid] = (countsByHotel[hid] || 0) + 1;
+          const list = bookingsByHotel.get(hid) || [];
+          list.push(b);
+          bookingsByHotel.set(hid, list);
         }
+
+        const blocksByHotel = new Map<string, any[]>();
+        for (const blk of blocks as any[]) {
+          const hid = String(blk.hotelId);
+          const list = blocksByHotel.get(hid) || [];
+          list.push(blk);
+          blocksByHotel.set(hid, list);
+        }
+
         for (const h of allHotels) {
-          const totalHotelRooms = (h.roomTypes || []).reduce(
-            (sum: number, rt: any) => sum + (rt.totalRooms || 0),
-            0
-          );
-          if (
-            (countsByHotel[String(h._id)] || 0) >= Math.max(1, totalHotelRooms)
-          ) {
-            unavailableHotelIds.add(String(h._id));
+          const hid = String(h._id);
+          const rts = (h.roomTypes || []).filter((rt: any) => rt.isActive !== false);
+          if (rts.length === 0) {
+            unavailableHotelIds.add(hid);
+            continue;
+          }
+
+          const hBookings = bookingsByHotel.get(hid) || [];
+          const hBlocks = blocksByHotel.get(hid) || [];
+
+          let hasAnyAvailableCategory = false;
+          for (const rt of rts) {
+            const key = rt.roomKey || rt.type;
+            const total = Math.max(0, Number(rt.totalRooms) || 0);
+            if (total <= 0) continue;
+
+            let categoryFreeAllNights = true;
+            const cursor = new Date(start);
+            while (cursor < end) {
+              const dk = toDateKey(cursor);
+              const dayTs = cursor.getTime();
+              let used = 0;
+
+              for (const b of hBookings) {
+                const matched = findMatchingRoomType(rts, b.roomKey || b.roomType);
+                if (!matched || (matched.roomKey || matched.type) !== key) continue;
+                const bs = startOfDay(b.arrivalDate).getTime();
+                const be = startOfDay(b.departureDate).getTime();
+                if (dayTs >= bs && dayTs < be) {
+                  used += Math.max(1, Number(b.roomsCount) || 1);
+                }
+              }
+
+              for (const blk of hBlocks) {
+                if ((blk.roomKey || "").toLowerCase() !== key.toLowerCase()) continue;
+                const bs = startOfDay(blk.startDate).getTime();
+                const be = startOfDay(blk.endDate).getTime();
+                if (dayTs >= bs && dayTs <= be) {
+                  used += Math.max(1, Number(blk.blockedRooms) || 1);
+                }
+              }
+
+              if (used >= total) {
+                categoryFreeAllNights = false;
+                break;
+              }
+              cursor.setDate(cursor.getDate() + 1);
+              void dk;
+            }
+
+            if (categoryFreeAllNights) {
+              hasAnyAvailableCategory = true;
+              break;
+            }
+          }
+
+          if (!hasAnyAvailableCategory) {
+            unavailableHotelIds.add(hid);
           }
         }
       }
@@ -353,7 +431,7 @@ export const conciergeChat = async (
     }
 
     const [hotelDocs, activeOffers] = await Promise.all([
-      Hotel.find({}),
+      Hotel.find(PUBLIC_HOTEL_FILTER),
       findActiveOffers().catch(() => []),
     ]);
     const hotels = hotelDocs.map(normalizeHotelDoc);

@@ -3,40 +3,66 @@ import { clerkClient } from "@clerk/express";
 import ForbiddenError from "../../domain/errors/forbidden-error";
 import UnauthorizedError from "../../domain/errors/unauthorized-error";
 
+export type AppRole = "admin" | "hotel_partner" | "user";
+
 // Short-lived cache for Clerk publicMetadata role lookups when JWT claims omit metadata
-const roleCache = new Map<string, { isAdmin: boolean; expiresAt: number }>();
+const roleCache = new Map<string, { role: AppRole; expiresAt: number }>();
 const CACHE_TTL_MS = 60_000;
 
-export const checkIsAdminRequest = async (req: Request): Promise<boolean> => {
+export function invalidateRoleCache(userId: string) {
+  if (userId) roleCache.delete(userId);
+}
+
+function normalizeRole(raw: unknown): AppRole | null {
+  if (raw === "admin") return "admin";
+  if (raw === "hotel_partner" || raw === "hotel") return "hotel_partner";
+  if (raw === "user") return "user";
+  return null;
+}
+
+export const getUserRole = async (req: Request): Promise<AppRole> => {
   const auth = (req as any)?.auth;
   const userId: string | undefined = auth?.userId;
-  if (!userId) return false;
+  if (!userId) return "user";
 
   const claims = auth?.sessionClaims;
-  if (
-    claims?.metadata?.role === "admin" ||
-    claims?.publicMetadata?.role === "admin" ||
-    claims?.role === "admin"
-  ) {
-    return true;
+  const claimRole =
+    normalizeRole(claims?.metadata?.role) ||
+    normalizeRole(claims?.publicMetadata?.role) ||
+    normalizeRole(claims?.role);
+
+  if (claimRole === "admin" || claimRole === "hotel_partner") {
+    return claimRole;
   }
 
   const cached = roleCache.get(userId);
   if (cached && cached.expiresAt > Date.now()) {
-    return cached.isAdmin;
+    return cached.role;
   }
 
   try {
     const user = await clerkClient.users.getUser(userId);
-    const isUserAdmin = user?.publicMetadata?.role === "admin";
+    const resolved = normalizeRole(user?.publicMetadata?.role) || "user";
     roleCache.set(userId, {
-      isAdmin: isUserAdmin,
+      role: resolved,
       expiresAt: Date.now() + CACHE_TTL_MS,
     });
-    return isUserAdmin;
+    return resolved;
   } catch {
-    return false;
+    return "user";
   }
+};
+
+export const checkIsAdminRequest = async (req: Request): Promise<boolean> => {
+  const role = await getUserRole(req);
+  return role === "admin";
+};
+
+export const checkIsHotelPartnerRequest = async (
+  req: Request
+): Promise<boolean> => {
+  const role = await getUserRole(req);
+  return role === "hotel_partner";
 };
 
 export const isAdmin = async (
@@ -60,3 +86,27 @@ export const isAdmin = async (
     next(error);
   }
 };
+
+export const isHotelPartner = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const userId = (req as any)?.auth?.userId;
+    if (!userId) {
+      return next(new UnauthorizedError("Authentication required"));
+    }
+
+    const role = await getUserRole(req);
+    if (role !== "hotel_partner" && role !== "admin") {
+      return next(new ForbiddenError("Hotel partner privileges required"));
+    }
+
+    next();
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const isAdminOrPartner = isHotelPartner;

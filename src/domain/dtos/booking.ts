@@ -9,6 +9,8 @@ export const CreateBookingDTO = z.object({
   arrivalDate: z.string().min(1, "Arrival date is required"),
   departureDate: z.string().min(1, "Departure date is required"),
   roomType: z.string().min(1, "Room type is required"),
+  roomKey: z.string().optional(),
+  roomsCount: z.coerce.number().min(1, "Select at least 1 room").max(50).optional().default(1),
   adults: z.coerce.number().min(1, "At least 1 adult is required"),
   children: z.coerce.number().min(0).default(0),
   specialRequests: z.string().optional().default(""),

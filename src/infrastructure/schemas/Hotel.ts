@@ -2,14 +2,33 @@ import mongoose from "mongoose";
 
 const roomTypeSchema = new mongoose.Schema(
   {
+    roomKey: {
+      type: String,
+      trim: true,
+      lowercase: true,
+    },
     type: {
       type: String,
-      enum: ["single", "double", "deluxe", "suite"],
-      required: true,
+      enum: [
+        "single",
+        "double",
+        "twin",
+        "deluxe",
+        "suite",
+        "family",
+        "villa",
+        "custom",
+      ],
+      default: "custom",
     },
     name: {
       type: String,
       required: true,
+    },
+    description: {
+      type: String,
+      default: "",
+      trim: true,
     },
     price: {
       type: Number,
@@ -29,11 +48,59 @@ const roomTypeSchema = new mongoose.Schema(
     totalRooms: {
       type: Number,
       default: 4,
-      min: 1,
+      min: 0,
+    },
+    isActive: {
+      type: Boolean,
+      default: true,
     },
   },
   { _id: false }
 );
+
+export function slugifyRoomKey(raw: string): string {
+  return String(raw || "room")
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "") || "room";
+}
+
+export function normalizeRoomTypes(roomTypes: any[], fallbackBasePrice = 100) {
+  const source =
+    Array.isArray(roomTypes) && roomTypes.length > 0
+      ? roomTypes
+      : buildDefaultRoomTypes(fallbackBasePrice);
+
+  const usedKeys = new Set<string>();
+  return source.map((rt: any, index: number) => {
+    const rawKey = rt.roomKey
+      ? slugifyRoomKey(rt.roomKey)
+      : usedKeys.has(slugifyRoomKey(rt.type || ""))
+      ? slugifyRoomKey(rt.name || `${rt.type || "room"}-${index + 1}`)
+      : slugifyRoomKey(rt.type || rt.name || `room-${index + 1}`);
+
+    let uniqueKey = rawKey;
+    let suffix = 2;
+    while (usedKeys.has(uniqueKey)) {
+      uniqueKey = `${rawKey}-${suffix}`;
+      suffix += 1;
+    }
+    usedKeys.add(uniqueKey);
+
+    return {
+      roomKey: uniqueKey,
+      type: rt.type || "custom",
+      name: rt.name || "Standard Room",
+      description: rt.description || "",
+      price: Math.max(0, Number(rt.price) || fallbackBasePrice),
+      capacityAdults: Math.max(1, Number(rt.capacityAdults) || 2),
+      capacityChildren: Math.max(0, Number(rt.capacityChildren) || 0),
+      totalRooms: Math.max(0, Number(rt.totalRooms ?? 4)),
+      isActive: rt.isActive !== false,
+    };
+  });
+}
 
 const hotelSchema = new mongoose.Schema(
   {
@@ -102,44 +169,109 @@ const hotelSchema = new mongoose.Schema(
       type: [String],
       default: [],
     },
+    ownerId: {
+      type: String,
+      default: null,
+      index: true,
+    },
+    whatsappNumber: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+    contactEmail: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+    contactPhone: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+    approvalStatus: {
+      type: String,
+      enum: ["pending", "approved", "rejected", "suspended"],
+      default: "approved",
+      index: true,
+    },
+    rejectionReason: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+    isListed: {
+      type: Boolean,
+      default: true,
+    },
+    commissionRate: {
+      type: Number,
+      default: null,
+      min: 0,
+      max: 50,
+    },
   },
   { timestamps: true }
 );
+
+export const PUBLIC_HOTEL_FILTER = {
+  $and: [
+    {
+      $or: [
+        { approvalStatus: "approved" },
+        { approvalStatus: { $exists: false } },
+      ],
+    },
+    { isListed: { $ne: false } },
+  ],
+};
 
 export function buildDefaultRoomTypes(basePrice: number) {
   const base = Math.max(1, Math.round(basePrice || 100));
   return [
     {
+      roomKey: "single",
       type: "single" as const,
       name: "Classic Single Room",
+      description: "",
       price: base,
       capacityAdults: 2,
       capacityChildren: 1,
       totalRooms: 5,
+      isActive: true,
     },
     {
+      roomKey: "double",
       type: "double" as const,
       name: "Superior Double Room",
+      description: "",
       price: Math.round(base * 1.3),
       capacityAdults: 3,
       capacityChildren: 2,
       totalRooms: 5,
+      isActive: true,
     },
     {
+      roomKey: "deluxe",
       type: "deluxe" as const,
       name: "Deluxe Panoramic Room",
+      description: "",
       price: Math.round(base * 1.65),
       capacityAdults: 4,
       capacityChildren: 2,
       totalRooms: 3,
+      isActive: true,
     },
     {
+      roomKey: "suite",
       type: "suite" as const,
       name: "Executive Luxury Suite",
+      description: "",
       price: Math.round(base * 2.15),
       capacityAdults: 5,
       capacityChildren: 3,
       totalRooms: 2,
+      isActive: true,
     },
   ];
 }
@@ -184,9 +316,7 @@ export function normalizeHotelDoc(doc: any) {
   const obj = typeof doc.toObject === "function" ? doc.toObject() : { ...doc };
   const basePrice = Number(obj.price) || 100;
 
-  if (!obj.roomTypes || obj.roomTypes.length === 0) {
-    obj.roomTypes = buildDefaultRoomTypes(basePrice);
-  }
+  obj.roomTypes = normalizeRoomTypes(obj.roomTypes, basePrice);
   if (!obj.amenities || obj.amenities.length === 0) {
     obj.amenities = [
       "Free Wi-Fi",
@@ -210,6 +340,12 @@ export function normalizeHotelDoc(doc: any) {
     };
   }
   obj.tags = inferSmartTags(obj);
+  if (!obj.approvalStatus) obj.approvalStatus = "approved";
+  if (obj.isListed === undefined) obj.isListed = true;
+  if (obj.whatsappNumber === undefined) obj.whatsappNumber = "";
+  if (obj.contactEmail === undefined) obj.contactEmail = "";
+  if (obj.contactPhone === undefined) obj.contactPhone = "";
+  if (obj.commissionRate === undefined) obj.commissionRate = null;
   return obj;
 }
 

@@ -14,6 +14,8 @@ import wishlistRouter from "./api/wishlist";
 import offerRouter from "./api/offer";
 import faqRouter from "./api/faq";
 import destinationRouter from "./api/destination";
+import partnerRouter from "./api/partner";
+import financeRouter from "./api/finance";
 
 const app = express();
 
@@ -60,6 +62,8 @@ app.use("/api/wishlists", wishlistRouter);
 app.use("/api/offers", offerRouter);
 app.use("/api/faqs", faqRouter);
 app.use("/api/destinations", destinationRouter);
+app.use("/api/partners", partnerRouter);
+app.use("/api/finance", financeRouter);
 
 app.use(GlobalErrorHandlingMiddleware);
 connectDB();

@@ -10,6 +10,7 @@ const bookingSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       required: true,
       ref: "Hotel",
+      index: true,
     },
     userId: {
       type: String,
@@ -44,6 +45,19 @@ const bookingSchema = new mongoose.Schema(
       type: String,
       required: true,
     },
+    roomKey: {
+      type: String,
+      default: "",
+    },
+    roomName: {
+      type: String,
+      default: "",
+    },
+    roomsCount: {
+      type: Number,
+      default: 1,
+      min: 1,
+    },
     adults: {
       type: Number,
       required: true,
@@ -60,9 +74,53 @@ const bookingSchema = new mongoose.Schema(
       type: String,
       default: "",
     },
+    subtotalAmount: {
+      type: Number,
+      default: 0,
+    },
     discountAmount: {
       type: Number,
       default: 0,
+    },
+    discountFundedBy: {
+      type: String,
+      enum: ["none", "platform", "hotel"],
+      default: "none",
+    },
+    finalAmount: {
+      type: Number,
+      default: 0,
+    },
+    // Platform commission ("website cut") immutable snapshot at booking creation
+    commissionRate: {
+      type: Number,
+      default: 10,
+      min: 0,
+      max: 50,
+    },
+    commissionAmount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    hotelNetAmount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    commissionStatus: {
+      type: String,
+      enum: ["Pending", "Due", "Paid", "Waived"],
+      default: "Pending",
+      index: true,
+    },
+    commissionPaidAt: {
+      type: Date,
+      default: null,
+    },
+    settlementReference: {
+      type: String,
+      default: "",
     },
     payment: {
       type: String,
@@ -78,13 +136,40 @@ const bookingSchema = new mongoose.Schema(
       enum: ["Pending_WhatsApp", "Pay_At_Hotel", "Paid", "Refunded"],
       default: "Pending_WhatsApp",
     },
+    whatsappTargetNumber: {
+      type: String,
+      default: "",
+    },
     whatsappOrderUrl: {
       type: String,
       default: "",
     },
     status: {
       type: String,
+      enum: [
+        "Pending_Confirmation",
+        "Confirmed",
+        "Checked_In",
+        "Ongoing",
+        "Completed",
+        "Canceled",
+        "No_Show",
+      ],
+      default: "Pending_Confirmation",
       required: true,
+    },
+    confirmedAt: {
+      type: Date,
+      default: null,
+    },
+    canceledBy: {
+      type: String,
+      enum: ["guest", "hotel", "admin", null],
+      default: null,
+    },
+    cancellationReason: {
+      type: String,
+      default: "",
     },
   },
   { timestamps: true }

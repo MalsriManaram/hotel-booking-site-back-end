@@ -46,6 +46,11 @@ const reviewSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    hotelReply: {
+      text: { type: String, default: "", trim: true },
+      repliedAt: { type: Date, default: null },
+      repliedBy: { type: String, default: null },
+    },
   },
   { timestamps: true }
 );

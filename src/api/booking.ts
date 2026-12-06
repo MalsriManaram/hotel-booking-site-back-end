@@ -5,11 +5,16 @@ import {
   cancelBooking,
   getBookingsbyHotelId,
   getAllBookings,
+  getPartnerBookings,
   updateBookingStatusAdmin,
+  updateBookingStatusPartner,
   validatePromoEndpoint,
 } from "./../application/booking";
 import { isAuthenticated } from "./middlewares/authentication-middleware";
-import { isAdmin } from "./middlewares/authorization-middleware";
+import {
+  isAdmin,
+  isHotelPartner,
+} from "./middlewares/authorization-middleware";
 
 const bookingRouter = express.Router();
 
@@ -20,6 +25,15 @@ bookingRouter
 
 bookingRouter.route("/promo/validate").post(validatePromoEndpoint);
 bookingRouter.route("/cancel").post(isAuthenticated, cancelBooking);
+
+// Hotel Partner bookings routes
+bookingRouter
+  .route("/partner")
+  .get(isAuthenticated, isHotelPartner, getPartnerBookings);
+bookingRouter
+  .route("/partner/:id/status")
+  .patch(isAuthenticated, isHotelPartner, updateBookingStatusPartner);
+
 bookingRouter
   .route("/hotels/:id")
   .get(isAuthenticated, isAdmin, getBookingsbyHotelId);
