@@ -68,12 +68,12 @@ async function sendPartnerStatusEmail(opts: {
         <p>Hello <strong>${escapeHtml(opts.businessName)}</strong> team,</p>
         ${
           approved
-            ? `<p>Congratulations! Your StayLux Hotel Partner account has been approved. Sign out and sign back in (or refresh your session) to open your <strong>Hotel Partner Portal</strong>, list your properties, manage room inventory, receive direct WhatsApp bookings, and launch hotel-exclusive offers.</p>`
-            : `<p>Thank you for applying to StayLux. Unfortunately, we could not approve your partner application at this time.</p>${
+            ? `<p>Congratulations! Your StayLux Hotel Partner application has been approved. Sign in via the <strong>StayLux Become a Partner → Partner Portal Login</strong> page using your approved partner account to manage your properties, room categories, automatic &amp; manual room availability, hotel offers, and tracked net payouts.</p>`
+            : `<p>Thank you for your interest in StayLux. Unfortunately, we could not approve your partner inquiry at this time.</p>${
                 opts.reason
                   ? `<p><strong>Reason:</strong> ${escapeHtml(opts.reason)}</p>`
                   : ""
-              }<p>You may update your details and re-apply whenever ready.</p>`
+              }<p>You may update your details and submit a new partnership inquiry whenever ready.</p>`
         }
       </div>
     </div>
@@ -110,23 +110,19 @@ export const submitPartnerApplication = async (
   next: NextFunction
 ) => {
   try {
-    const userId = (req as any)?.auth?.userId;
-    const role = await getUserRole(req);
+    const userId = (req as any)?.auth?.userId || null;
 
-    if (role === "hotel_partner") {
-      throw new ValidationError("Your account is already an approved Hotel Partner.");
-    }
-    if (role === "admin") {
-      throw new ValidationError("Admin accounts cannot submit partner applications.");
-    }
-
-    const existingPending = await PartnerApplication.findOne({
-      userId,
-      status: "pending",
-    });
-    if (existingPending) {
-      throw new ValidationError(
-        "You already have a pending partner application under review."
+    // Strictly block signed-in normal guest users (or admins/partners) from self-registering as a partner
+    if (userId) {
+      const role = await getUserRole(req);
+      if (role === "hotel_partner") {
+        throw new ValidationError("Your account is already an approved Hotel Partner.");
+      }
+      if (role === "admin") {
+        throw new ValidationError("Admin accounts cannot submit partner applications.");
+      }
+      throw new ForbiddenError(
+        "Normal guest accounts cannot register as Hotel Partners. Please sign out and submit a business partnership inquiry, or contact StayLux Admin."
       );
     }
 
@@ -137,22 +133,27 @@ export const submitPartnerApplication = async (
       );
     }
 
-    let resolvedApplicantEmail = (parsed.data.applicantEmail || "").trim();
-    if (!resolvedApplicantEmail) {
-      try {
-        const clerkUser = await clerkClient.users.getUser(userId);
-        resolvedApplicantEmail =
-          clerkUser?.emailAddresses?.[0]?.emailAddress || "";
-      } catch {
-        // Fallback to contact email
-      }
-    }
-    if (!resolvedApplicantEmail) {
-      resolvedApplicantEmail = parsed.data.contactEmail;
+    const normalizedContactEmail = parsed.data.contactEmail.toLowerCase();
+    const existingPending = await PartnerApplication.findOne({
+      contactEmail: {
+        $regex: new RegExp(
+          `^${normalizedContactEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`,
+          "i"
+        ),
+      },
+      status: "pending",
+    });
+    if (existingPending) {
+      throw new ValidationError(
+        "A partnership inquiry for this business email is already under Admin review."
+      );
     }
 
+    const resolvedApplicantEmail =
+      (parsed.data.applicantEmail || "").trim() || parsed.data.contactEmail;
+
     const created = await PartnerApplication.create({
-      userId,
+      userId: null,
       ...parsed.data,
       applicantEmail: resolvedApplicantEmail,
       whatsappNumber: parsed.data.whatsappNumber.replace(/[^0-9+]/g, ""),
@@ -160,7 +161,8 @@ export const submitPartnerApplication = async (
     });
 
     res.status(201).json({
-      message: "Partner application submitted for admin review",
+      message:
+        "Property partnership inquiry submitted! StayLux Admin will verify your property and issue your dedicated Partner Portal credentials.",
       application: created,
     });
   } catch (error) {
@@ -206,22 +208,52 @@ export const reviewPartnerApplication = async (
     application.rejectionReason = status === "rejected" ? String(rejectionReason || "") : "";
     await application.save();
 
+    let provisioningNote = "";
     if (status === "approved") {
-      try {
-        const user = await clerkClient.users.getUser(application.userId);
-        const currentRole = user?.publicMetadata?.role;
-        if (currentRole !== "admin") {
-          await clerkClient.users.updateUserMetadata(application.userId, {
-            publicMetadata: {
-              ...(user.publicMetadata || {}),
-              role: "hotel_partner",
-              partnerBusinessName: application.businessName,
-            },
-          });
+      if (application.userId) {
+        try {
+          const user = await clerkClient.users.getUser(application.userId);
+          const currentRole = user?.publicMetadata?.role;
+          if (currentRole !== "admin") {
+            await clerkClient.users.updateUserMetadata(application.userId, {
+              publicMetadata: {
+                ...(user.publicMetadata || {}),
+                role: "hotel_partner",
+                partnerBusinessName: application.businessName,
+              },
+            });
+          }
+          invalidateRoleCache(application.userId);
+          provisioningNote = "Partner role enabled on existing account.";
+        } catch (err: any) {
+          logger.warn("Clerk role update warning:", err?.message ?? err);
         }
-        invalidateRoleCache(application.userId);
-      } catch (err: any) {
-        logger.warn("Clerk role update warning:", err?.message ?? err);
+      } else {
+        // Business inquiry without a linked guest user -> invite dedicated partner email via Clerk
+        const inviteEmail = (
+          application.contactEmail || application.applicantEmail || ""
+        ).trim();
+        if (inviteEmail) {
+          try {
+            const frontendUrl = (process.env.FRONTEND_URL || "")
+              .split(",")[0]
+              ?.trim()
+              .replace(/\/+$/, "");
+            await clerkClient.invitations.createInvitation({
+              emailAddress: inviteEmail,
+              publicMetadata: {
+                role: "hotel_partner",
+                partnerBusinessName: application.businessName,
+              },
+              ...(frontendUrl ? { redirectUrl: `${frontendUrl}/partner/sign-in` } : {}),
+              ignoreExisting: false,
+            });
+            provisioningNote = `Partner invitation sent to ${inviteEmail}.`;
+          } catch (err: any) {
+            logger.warn("Clerk partner invitation skipped:", err?.message ?? err);
+            provisioningNote = `Approved! Please invite or assign role 'hotel_partner' to ${inviteEmail} in Clerk.`;
+          }
+        }
       }
     }
 
@@ -235,7 +267,9 @@ export const reviewPartnerApplication = async (
     );
 
     res.status(200).json({
-      message: `Partner application ${status}`,
+      message: provisioningNote
+        ? `Partner application ${status}. ${provisioningNote}`
+        : `Partner application ${status}`,
       application,
     });
   } catch (error) {
@@ -255,19 +289,21 @@ export const revokePartnerAccess = async (
       throw new NotFoundError("Partner record not found");
     }
 
-    try {
-      const user = await clerkClient.users.getUser(application.userId);
-      if (user?.publicMetadata?.role !== "admin") {
-        await clerkClient.users.updateUserMetadata(application.userId, {
-          publicMetadata: {
-            ...(user.publicMetadata || {}),
-            role: "user",
-          },
-        });
+    if (application.userId) {
+      try {
+        const user = await clerkClient.users.getUser(application.userId);
+        if (user?.publicMetadata?.role !== "admin") {
+          await clerkClient.users.updateUserMetadata(application.userId, {
+            publicMetadata: {
+              ...(user.publicMetadata || {}),
+              role: "user",
+            },
+          });
+        }
+        invalidateRoleCache(application.userId);
+      } catch (err: any) {
+        logger.warn("Clerk role revoke warning:", err?.message ?? err);
       }
-      invalidateRoleCache(application.userId);
-    } catch (err: any) {
-      logger.warn("Clerk role revoke warning:", err?.message ?? err);
     }
 
     application.status = "rejected";

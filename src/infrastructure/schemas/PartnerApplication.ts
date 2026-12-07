@@ -4,7 +4,8 @@ const partnerApplicationSchema = new mongoose.Schema(
   {
     userId: {
       type: String,
-      required: true,
+      required: false,
+      default: null,
       index: true,
     },
     applicantName: {
