@@ -8,6 +8,7 @@ import {
 } from "../application/faq";
 import { isAuthenticated } from "./middlewares/authentication-middleware";
 import { isAdmin } from "./middlewares/authorization-middleware";
+import { validateObjectId } from "./middlewares/security-middleware";
 
 const faqRouter = express.Router();
 
@@ -18,7 +19,7 @@ faqRouter
   .post(isAuthenticated, isAdmin, createFaq);
 faqRouter
   .route("/:id")
-  .put(isAuthenticated, isAdmin, updateFaq)
-  .delete(isAuthenticated, isAdmin, deleteFaq);
+  .put(validateObjectId("id"), isAuthenticated, isAdmin, updateFaq)
+  .delete(validateObjectId("id"), isAuthenticated, isAdmin, deleteFaq);
 
 export default faqRouter;

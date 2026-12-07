@@ -6,12 +6,15 @@ import {
   updateHotelCommissionRate,
   settleSingleBookingCommission,
   settleHotelDueCommissions,
+  getAdminAiSettings,
+  updateAdminAiSettings,
 } from "../application/finance";
 import { isAuthenticated } from "./middlewares/authentication-middleware";
 import {
   isAdmin,
   isHotelPartner,
 } from "./middlewares/authorization-middleware";
+import { validateObjectId } from "./middlewares/security-middleware";
 
 const financeRouter = express.Router();
 
@@ -26,13 +29,32 @@ financeRouter
   .route("/admin/settings")
   .patch(isAuthenticated, isAdmin, updatePlatformCommissionSettings);
 financeRouter
+  .route("/admin/ai-settings")
+  .get(isAuthenticated, isAdmin, getAdminAiSettings)
+  .patch(isAuthenticated, isAdmin, updateAdminAiSettings);
+financeRouter
   .route("/admin/hotels/:hotelId/commission")
-  .patch(isAuthenticated, isAdmin, updateHotelCommissionRate);
+  .patch(
+    validateObjectId("hotelId"),
+    isAuthenticated,
+    isAdmin,
+    updateHotelCommissionRate
+  );
 financeRouter
   .route("/admin/hotels/:hotelId/settle-due")
-  .post(isAuthenticated, isAdmin, settleHotelDueCommissions);
+  .post(
+    validateObjectId("hotelId"),
+    isAuthenticated,
+    isAdmin,
+    settleHotelDueCommissions
+  );
 financeRouter
   .route("/admin/bookings/:id/settle")
-  .patch(isAuthenticated, isAdmin, settleSingleBookingCommission);
+  .patch(
+    validateObjectId("id"),
+    isAuthenticated,
+    isAdmin,
+    settleSingleBookingCommission
+  );
 
 export default financeRouter;

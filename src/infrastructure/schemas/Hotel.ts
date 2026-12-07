@@ -143,14 +143,7 @@ const hotelSchema = new mongoose.Schema(
     },
     amenities: {
       type: [String],
-      default: [
-        "Free Wi-Fi",
-        "Restaurant",
-        "Flat-screen TV",
-        "Coffee maker",
-        "Air Conditioning",
-        "24/7 Front Desk",
-      ],
+      default: [],
     },
     roomTypes: {
       type: [roomTypeSchema],
@@ -210,9 +203,20 @@ const hotelSchema = new mongoose.Schema(
       min: 0,
       max: 50,
     },
+    // Persisted AI review summary so Gemini does not re-generate after restarts
+    aiReviewSummary: {
+      type: String,
+      default: "",
+    },
+    aiReviewSummaryKey: {
+      type: String,
+      default: "",
+    },
   },
   { timestamps: true }
 );
+
+hotelSchema.index({ approvalStatus: 1, isListed: 1, createdAt: -1 });
 
 export const PUBLIC_HOTEL_FILTER = {
   $and: [
@@ -316,30 +320,22 @@ export function normalizeHotelDoc(doc: any) {
   const obj = typeof doc.toObject === "function" ? doc.toObject() : { ...doc };
   const basePrice = Number(obj.price) || 100;
 
-  obj.roomTypes = normalizeRoomTypes(obj.roomTypes, basePrice);
-  if (!obj.amenities || obj.amenities.length === 0) {
-    obj.amenities = [
-      "Free Wi-Fi",
-      "Restaurant",
-      "Flat-screen TV",
-      "Coffee maker",
-      "Air Conditioning",
-      "24/7 Front Desk",
-    ];
-  }
+  obj.roomTypes =
+    Array.isArray(obj.roomTypes) && obj.roomTypes.length > 0
+      ? normalizeRoomTypes(obj.roomTypes, basePrice)
+      : [];
+  obj.amenities = Array.isArray(obj.amenities)
+    ? obj.amenities.map((a: any) => String(a || "").trim()).filter(Boolean)
+    : [];
   if (!obj.images || obj.images.length === 0) {
     obj.images = obj.image ? [obj.image] : [];
   } else if (obj.image && !obj.images.includes(obj.image)) {
     obj.images = [obj.image, ...obj.images];
   }
-  if (!obj.policies) {
-    obj.policies = {
-      checkIn: "14:00",
-      checkOut: "11:00",
-      freeCancellationHours: 48,
-    };
-  }
-  obj.tags = inferSmartTags(obj);
+  obj.policies = obj.policies || {};
+  obj.tags = Array.isArray(obj.tags)
+    ? obj.tags.map((t: any) => String(t || "").trim()).filter(Boolean)
+    : [];
   if (!obj.approvalStatus) obj.approvalStatus = "approved";
   if (obj.isListed === undefined) obj.isListed = true;
   if (obj.whatsappNumber === undefined) obj.whatsappNumber = "";

@@ -16,11 +16,14 @@ import {
   isAdmin,
   isHotelPartner,
 } from "./middlewares/authorization-middleware";
+import { validateObjectId } from "./middlewares/security-middleware";
 
 const offerRouter = express.Router();
 
 offerRouter.route("/admin").get(isAuthenticated, isAdmin, getAdminOffers);
-offerRouter.route("/hotel/:hotelId").get(getOffersForHotel);
+offerRouter
+  .route("/hotel/:hotelId")
+  .get(validateObjectId("hotelId"), getOffersForHotel);
 
 // Hotel Partner Offers routes
 offerRouter
@@ -29,8 +32,13 @@ offerRouter
   .post(isAuthenticated, isHotelPartner, createPartnerOffer);
 offerRouter
   .route("/partner/:id")
-  .put(isAuthenticated, isHotelPartner, updatePartnerOffer)
-  .delete(isAuthenticated, isHotelPartner, deletePartnerOffer);
+  .put(validateObjectId("id"), isAuthenticated, isHotelPartner, updatePartnerOffer)
+  .delete(
+    validateObjectId("id"),
+    isAuthenticated,
+    isHotelPartner,
+    deletePartnerOffer
+  );
 
 offerRouter
   .route("/")
@@ -38,7 +46,7 @@ offerRouter
   .post(isAuthenticated, isAdmin, createOffer);
 offerRouter
   .route("/:id")
-  .put(isAuthenticated, isAdmin, updateOffer)
-  .delete(isAuthenticated, isAdmin, deleteOffer);
+  .put(validateObjectId("id"), isAuthenticated, isAdmin, updateOffer)
+  .delete(validateObjectId("id"), isAuthenticated, isAdmin, deleteOffer);
 
 export default offerRouter;

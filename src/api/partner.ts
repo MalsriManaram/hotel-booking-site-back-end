@@ -8,20 +8,30 @@ import {
 } from "../application/partner";
 import { isAuthenticated } from "./middlewares/authentication-middleware";
 import { isAdmin } from "./middlewares/authorization-middleware";
+import { createRateLimiter } from "./middlewares/rate-limit-middleware";
+import { validateObjectId } from "./middlewares/security-middleware";
 
 const partnerRouter = express.Router();
+const partnerApplyLimiter = createRateLimiter(5, 5 * 60_000);
 
 partnerRouter.route("/me").get(isAuthenticated, getMyPartnerStatus);
-partnerRouter.route("/apply").post(isAuthenticated, submitPartnerApplication);
+partnerRouter
+  .route("/apply")
+  .post(partnerApplyLimiter, isAuthenticated, submitPartnerApplication);
 
 partnerRouter
   .route("/admin")
   .get(isAuthenticated, isAdmin, getAllPartnerApplications);
 partnerRouter
   .route("/admin/:id/review")
-  .patch(isAuthenticated, isAdmin, reviewPartnerApplication);
+  .patch(
+    validateObjectId("id"),
+    isAuthenticated,
+    isAdmin,
+    reviewPartnerApplication
+  );
 partnerRouter
   .route("/admin/:id/revoke")
-  .patch(isAuthenticated, isAdmin, revokePartnerAccess);
+  .patch(validateObjectId("id"), isAuthenticated, isAdmin, revokePartnerAccess);
 
 export default partnerRouter;

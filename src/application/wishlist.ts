@@ -1,7 +1,9 @@
 import { Request, Response, NextFunction } from "express";
+import mongoose from "mongoose";
 import Wishlist from "../infrastructure/schemas/Wishlist";
 import Hotel, { normalizeHotelDoc } from "../infrastructure/schemas/Hotel";
 import NotFoundError from "../domain/errors/not-found-error";
+import ValidationError from "../domain/errors/validation-error";
 
 export const getUserWishlist = async (
   req: Request,
@@ -33,6 +35,10 @@ export const toggleWishlist = async (
   try {
     const userId = (req as any)?.auth?.userId;
     const { hotelId } = req.body;
+
+    if (!hotelId || !mongoose.Types.ObjectId.isValid(String(hotelId))) {
+      throw new ValidationError("Valid hotelId is required");
+    }
 
     const hotelExists = await Hotel.exists({ _id: hotelId });
     if (!hotelExists) {

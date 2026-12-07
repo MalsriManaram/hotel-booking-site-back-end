@@ -8,6 +8,7 @@ import {
 } from "../application/destination";
 import { isAuthenticated } from "./middlewares/authentication-middleware";
 import { isAdmin } from "./middlewares/authorization-middleware";
+import { validateObjectId } from "./middlewares/security-middleware";
 
 const destinationRouter = express.Router();
 
@@ -20,7 +21,7 @@ destinationRouter
   .post(isAuthenticated, isAdmin, createDestination);
 destinationRouter
   .route("/:id")
-  .put(isAuthenticated, isAdmin, updateDestination)
-  .delete(isAuthenticated, isAdmin, deleteDestination);
+  .put(validateObjectId("id"), isAuthenticated, isAdmin, updateDestination)
+  .delete(validateObjectId("id"), isAuthenticated, isAdmin, deleteDestination);
 
 export default destinationRouter;

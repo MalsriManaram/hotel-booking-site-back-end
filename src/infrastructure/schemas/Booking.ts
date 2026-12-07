@@ -162,6 +162,19 @@ const bookingSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    adminConfirmed: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    adminConfirmedAt: {
+      type: Date,
+      default: null,
+    },
+    adminConfirmedBy: {
+      type: String,
+      default: null,
+    },
     canceledBy: {
       type: String,
       enum: ["guest", "hotel", "admin", null],
@@ -174,5 +187,10 @@ const bookingSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+
+bookingSchema.index({ hotelId: 1, status: 1, arrivalDate: 1, departureDate: 1 });
+bookingSchema.index({ userId: 1, createdAt: -1 });
+bookingSchema.index({ status: 1, departureDate: 1 });
+bookingSchema.index({ hotelId: 1, commissionStatus: 1 });
 
 export default mongoose.model("Booking", bookingSchema);

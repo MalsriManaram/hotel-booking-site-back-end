@@ -9,18 +9,24 @@ import {
   invalidateRoleCache,
 } from "../api/middlewares/authorization-middleware";
 import { escapeHtml, getMailTransporter } from "./contact";
+import logger from "../infrastructure/logger";
 
 const PartnerApplicationDTO = z.object({
-  applicantName: z.string().min(2, "Your name is required").max(120),
-  applicantEmail: z.string().email("Valid applicant email is required"),
-  businessName: z.string().min(2, "Hotel or business name is required").max(160),
-  contactEmail: z.string().email("Valid business email is required"),
-  contactPhone: z.string().min(7, "Valid phone number is required").max(30),
-  whatsappNumber: z.string().min(7, "Valid WhatsApp number is required").max(30),
-  city: z.string().min(2, "City is required").max(100),
-  country: z.string().max(100).optional().default(""),
+  applicantName: z.string().trim().min(2, "Your name is required").max(120),
+  applicantEmail: z
+    .string()
+    .trim()
+    .email("Valid applicant email is required")
+    .or(z.literal(""))
+    .optional(),
+  businessName: z.string().trim().min(2, "Hotel or business name is required").max(160),
+  contactEmail: z.string().trim().email("Valid business email is required"),
+  contactPhone: z.string().trim().min(7, "Valid phone number is required").max(30),
+  whatsappNumber: z.string().trim().min(7, "Valid WhatsApp number is required").max(30),
+  city: z.string().trim().min(2, "City is required").max(100),
+  country: z.string().trim().max(100).optional().default(""),
   propertyCount: z.coerce.number().min(1).max(200).optional().default(1),
-  notes: z.string().max(1000).optional().default(""),
+  notes: z.string().trim().max(1000).optional().default(""),
 });
 
 async function sendPartnerStatusEmail(opts: {
@@ -120,9 +126,24 @@ export const submitPartnerApplication = async (
       );
     }
 
+    let resolvedApplicantEmail = (parsed.data.applicantEmail || "").trim();
+    if (!resolvedApplicantEmail) {
+      try {
+        const clerkUser = await clerkClient.users.getUser(userId);
+        resolvedApplicantEmail =
+          clerkUser?.emailAddresses?.[0]?.emailAddress || "";
+      } catch {
+        // Fallback to contact email
+      }
+    }
+    if (!resolvedApplicantEmail) {
+      resolvedApplicantEmail = parsed.data.contactEmail;
+    }
+
     const created = await PartnerApplication.create({
       userId,
       ...parsed.data,
+      applicantEmail: resolvedApplicantEmail,
       whatsappNumber: parsed.data.whatsappNumber.replace(/[^0-9+]/g, ""),
       status: "pending",
     });
@@ -189,7 +210,7 @@ export const reviewPartnerApplication = async (
         }
         invalidateRoleCache(application.userId);
       } catch (err: any) {
-        console.warn("Clerk role update warning:", err?.message ?? err);
+        logger.warn("Clerk role update warning:", err?.message ?? err);
       }
     }
 
@@ -199,7 +220,7 @@ export const reviewPartnerApplication = async (
       status,
       reason: application.rejectionReason,
     }).catch((err) =>
-      console.warn("Partner status email skipped:", err?.message ?? err)
+      logger.warn("Partner status email skipped:", err?.message ?? err)
     );
 
     res.status(200).json({
@@ -235,7 +256,7 @@ export const revokePartnerAccess = async (
       }
       invalidateRoleCache(application.userId);
     } catch (err: any) {
-      console.warn("Clerk role revoke warning:", err?.message ?? err);
+      logger.warn("Clerk role revoke warning:", err?.message ?? err);
     }
 
     application.status = "rejected";

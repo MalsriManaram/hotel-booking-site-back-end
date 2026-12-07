@@ -8,7 +8,12 @@ import NotFoundError from "../domain/errors/not-found-error";
 import ForbiddenError from "../domain/errors/forbidden-error";
 import { checkIsAdminRequest } from "../api/middlewares/authorization-middleware";
 import { upsertHotelVector } from "./embedding";
-import { isGeminiConfigured, summarizeReviewsWithGemini } from "./gemini";
+import {
+  isGeminiConfigured,
+  resolveEffectiveAiConfig,
+  summarizeReviewsWithGemini,
+} from "./gemini";
+import logger from "../infrastructure/logger";
 
 const CreateReviewDTO = z.object({
   hotelId: z.string().min(1),
@@ -93,38 +98,63 @@ export const getReviewsByHotel = async (
     const { hotelId } = req.params;
     const [reviews, hotel] = await Promise.all([
       Review.find({ hotelId }).sort({ createdAt: -1 }),
-      Hotel.findById(hotelId, { name: 1 }),
+      Hotel.findById(hotelId, {
+        name: 1,
+        aiReviewSummary: 1,
+        aiReviewSummaryKey: 1,
+      }),
     ]);
 
     const summary = buildLocalReviewHighlights(reviews);
 
-    // Upgrade summary with Gemini 3.8 Flash Free Tier (cached per review state)
-    if (reviews.length > 0 && isGeminiConfigured()) {
-      try {
-        const latestStamp = reviews[0]?.updatedAt
-          ? new Date(reviews[0].updatedAt).getTime()
-          : reviews.length;
-        const cacheKey = `${hotelId}:${reviews.length}:${latestStamp}`;
-        const reviewsText = reviews
-          .slice(0, 12)
-          .map(
-            (r) =>
-              `[${r.rating}/5, ${r.tripType}] ${r.title ? r.title + ": " : ""}${
-                r.comment
-              }`
-          )
-          .join("\n");
+    // Token-efficient Gemini summary: respect global AI mode & persist in MongoDB
+    const aiConfig = await resolveEffectiveAiConfig();
+    const minReviewsForAi = aiConfig.effectiveMode === "full" ? 1 : 3;
+    if (
+      aiConfig.effectiveMode !== "off" &&
+      reviews.length >= minReviewsForAi &&
+      isGeminiConfigured()
+    ) {
+      const latestStamp = reviews[0]?.updatedAt
+        ? new Date(reviews[0].updatedAt).getTime()
+        : reviews.length;
+      const cacheKey = `${hotelId}:${reviews.length}:${latestStamp}`;
 
-        const geminiSummary = await summarizeReviewsWithGemini({
-          cacheKey,
-          hotelName: hotel?.name || "StayLux Hotel",
-          reviewsText,
-        });
-        if (geminiSummary) {
-          summary.aiSummary = geminiSummary;
+      if (hotel?.aiReviewSummary && hotel?.aiReviewSummaryKey === cacheKey) {
+        // Serve persisted MongoDB summary (0 tokens even across server restarts!)
+        summary.aiSummary = hotel.aiReviewSummary;
+      } else {
+        try {
+          const reviewsText = reviews
+            .slice(0, 8)
+            .map((r) => {
+              const snippet = String(r.comment || "").slice(0, 180);
+              return `[${r.rating}/5, ${r.tripType}] ${
+                r.title ? `${String(r.title).slice(0, 60)}: ` : ""
+              }${snippet}`;
+            })
+            .join("\n");
+
+          const geminiSummary = await summarizeReviewsWithGemini({
+            cacheKey,
+            hotelName: hotel?.name || "StayLux Hotel",
+            reviewsText,
+          });
+          if (geminiSummary) {
+            summary.aiSummary = geminiSummary;
+            Hotel.updateOne(
+              { _id: hotelId },
+              {
+                $set: {
+                  aiReviewSummary: geminiSummary,
+                  aiReviewSummaryKey: cacheKey,
+                },
+              }
+            ).catch(() => {});
+          }
+        } catch (err: any) {
+          logger.warn("Gemini review summary fallback:", err?.message ?? err);
         }
-      } catch (err: any) {
-        console.warn("Gemini review summary fallback:", err?.message ?? err);
       }
     }
 
@@ -242,7 +272,32 @@ export const deleteReview = async (
       throw new ForbiddenError("You can only delete your own review");
     }
 
+    const deletedHotelId = review.hotelId;
+    const deletedRating = Number(review.rating) || 0;
     await Review.findByIdAndDelete(id);
+
+    const hotel = await Hotel.findById(deletedHotelId);
+    if (hotel) {
+      const remainingReviews = await Review.find({ hotelId: deletedHotelId });
+      if (remainingReviews.length > 0 && (hotel.reviews || 0) <= remainingReviews.length + 1) {
+        const sum = remainingReviews.reduce((acc, r) => acc + (Number(r.rating) || 0), 0);
+        hotel.reviews = remainingReviews.length;
+        hotel.rating = Number((sum / remainingReviews.length).toFixed(1));
+      } else {
+        const prevCount = Math.max(0, (hotel.reviews || 0) - 1);
+        if (prevCount === 0) {
+          hotel.reviews = 0;
+          hotel.rating = 0;
+        } else {
+          const prevSum = (hotel.rating || 0) * (prevCount + 1);
+          const nextAvg = (prevSum - deletedRating) / prevCount;
+          hotel.reviews = prevCount;
+          hotel.rating = Number(Math.min(5, Math.max(1, nextAvg)).toFixed(1));
+        }
+      }
+      await hotel.save();
+    }
+
     res.status(200).json({ message: "Review deleted" });
   } catch (error) {
     next(error);

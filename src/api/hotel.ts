@@ -2,21 +2,23 @@ import express from "express";
 import {
   getAllHotels,
   getAdminAllHotels,
-  getPartnerHotels,
   getHotelById,
   createHotel,
   deleteHotel,
   updateHotel,
-  createPartnerHotel,
-  updatePartnerHotel,
-  deletePartnerHotel,
-  togglePartnerHotelListing,
   updateHotelApproval,
   getHotelLocations,
   getHotelAvailability,
   getAdminDashboardStats,
-  getPartnerDashboardStats,
 } from "./../application/hotel";
+import {
+  getPartnerHotels,
+  createPartnerHotel,
+  updatePartnerHotel,
+  deletePartnerHotel,
+  togglePartnerHotelListing,
+  getPartnerDashboardStats,
+} from "./../application/hotel-partner";
 import { isAuthenticated } from "./middlewares/authentication-middleware";
 import {
   isAdmin,
@@ -29,11 +31,17 @@ import {
   deleteRoomBlock,
 } from "../application/availability";
 import { createEmbeddings } from "../application/embedding";
-import { retrieve, conciergeChat } from "../application/retrieve";
+import { retrieve } from "../application/retrieve";
+import { conciergeChat } from "../application/concierge";
+import { getHotelFilters } from "../application/hotel-filters";
+import { createRateLimiter } from "./middlewares/rate-limit-middleware";
+import { validateObjectId } from "./middlewares/security-middleware";
 
 const hotelsRouter = express.Router();
+const conciergeLimiter = createRateLimiter(8, 60_000);
 
 hotelsRouter.route("/locations").get(getHotelLocations);
+hotelsRouter.route("/filters").get(getHotelFilters);
 hotelsRouter
   .route("/admin/stats")
   .get(isAuthenticated, isAdmin, getAdminDashboardStats);
@@ -44,7 +52,7 @@ hotelsRouter
   .route("/embeddings/create")
   .post(isAuthenticated, isAdmin, createEmbeddings);
 hotelsRouter.route("/search/retrieve").get(retrieve);
-hotelsRouter.route("/concierge").post(conciergeChat);
+hotelsRouter.route("/concierge").post(conciergeLimiter, conciergeChat);
 
 // Hotel Partner routes (must come before /:id)
 hotelsRouter
@@ -58,38 +66,75 @@ hotelsRouter
   .post(isAuthenticated, isHotelPartner, createPartnerHotel);
 hotelsRouter
   .route("/partner/:id/listing")
-  .patch(isAuthenticated, isHotelPartner, togglePartnerHotelListing);
+  .patch(
+    validateObjectId("id"),
+    isAuthenticated,
+    isHotelPartner,
+    togglePartnerHotelListing
+  );
 hotelsRouter
   .route("/partner/:id/inventory")
-  .get(isAuthenticated, isHotelPartner, getPartnerHotelInventory);
+  .get(
+    validateObjectId("id"),
+    isAuthenticated,
+    isHotelPartner,
+    getPartnerHotelInventory
+  );
 hotelsRouter
   .route("/partner/:id/rooms")
-  .patch(isAuthenticated, isHotelPartner, updatePartnerRoomInventory);
+  .patch(
+    validateObjectId("id"),
+    isAuthenticated,
+    isHotelPartner,
+    updatePartnerRoomInventory
+  );
 hotelsRouter
   .route("/partner/:id/blocks")
-  .post(isAuthenticated, isHotelPartner, createRoomBlock);
+  .post(
+    validateObjectId("id"),
+    isAuthenticated,
+    isHotelPartner,
+    createRoomBlock
+  );
 hotelsRouter
   .route("/partner/:id/blocks/:blockId")
-  .delete(isAuthenticated, isHotelPartner, deleteRoomBlock);
+  .delete(
+    validateObjectId("id", "blockId"),
+    isAuthenticated,
+    isHotelPartner,
+    deleteRoomBlock
+  );
 hotelsRouter
   .route("/partner/:id")
-  .put(isAuthenticated, isHotelPartner, updatePartnerHotel)
-  .delete(isAuthenticated, isHotelPartner, deletePartnerHotel);
+  .put(
+    validateObjectId("id"),
+    isAuthenticated,
+    isHotelPartner,
+    updatePartnerHotel
+  )
+  .delete(
+    validateObjectId("id"),
+    isAuthenticated,
+    isHotelPartner,
+    deletePartnerHotel
+  );
 
 hotelsRouter
   .route("/")
   .get(getAllHotels)
   .post(isAuthenticated, isAdmin, createHotel);
 
-hotelsRouter.route("/:id/availability").get(getHotelAvailability);
+hotelsRouter
+  .route("/:id/availability")
+  .get(validateObjectId("id"), getHotelAvailability);
 hotelsRouter
   .route("/:id/approval")
-  .patch(isAuthenticated, isAdmin, updateHotelApproval);
+  .patch(validateObjectId("id"), isAuthenticated, isAdmin, updateHotelApproval);
 
 hotelsRouter
   .route("/:id")
-  .get(getHotelById)
-  .put(isAuthenticated, isAdmin, updateHotel)
-  .delete(isAuthenticated, isAdmin, deleteHotel);
+  .get(validateObjectId("id"), getHotelById)
+  .put(validateObjectId("id"), isAuthenticated, isAdmin, updateHotel)
+  .delete(validateObjectId("id"), isAuthenticated, isAdmin, deleteHotel);
 
 export default hotelsRouter;

@@ -8,17 +8,31 @@ import {
 } from "../application/review";
 import { isAuthenticated } from "./middlewares/authentication-middleware";
 import { isHotelPartner } from "./middlewares/authorization-middleware";
+import { createRateLimiter } from "./middlewares/rate-limit-middleware";
+import { validateObjectId } from "./middlewares/security-middleware";
 
 const reviewRouter = express.Router();
+const reviewSubmitLimiter = createRateLimiter(10, 60_000);
 
 reviewRouter
   .route("/partner")
   .get(isAuthenticated, isHotelPartner, getPartnerReviews);
-reviewRouter.route("/hotel/:hotelId").get(getReviewsByHotel);
-reviewRouter.route("/").post(isAuthenticated, upsertReview);
+reviewRouter
+  .route("/hotel/:hotelId")
+  .get(validateObjectId("hotelId"), getReviewsByHotel);
+reviewRouter
+  .route("/")
+  .post(reviewSubmitLimiter, isAuthenticated, upsertReview);
 reviewRouter
   .route("/:id/reply")
-  .patch(isAuthenticated, isHotelPartner, replyToReview);
-reviewRouter.route("/:id").delete(isAuthenticated, deleteReview);
+  .patch(
+    validateObjectId("id"),
+    isAuthenticated,
+    isHotelPartner,
+    replyToReview
+  );
+reviewRouter
+  .route("/:id")
+  .delete(validateObjectId("id"), isAuthenticated, deleteReview);
 
 export default reviewRouter;

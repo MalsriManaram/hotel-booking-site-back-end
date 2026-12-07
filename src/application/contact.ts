@@ -3,6 +3,7 @@ import Contact from "../infrastructure/schemas/Contact";
 import nodemailer from "nodemailer";
 import { ContactDTO } from "../domain/dtos/contact";
 import NotFoundError from "../domain/errors/not-found-error";
+import logger from "../infrastructure/logger";
 
 export function escapeHtml(str: string): string {
   return String(str)
@@ -142,7 +143,7 @@ export const createContact = async (
         });
         emailSent = true;
       } catch (mailErr: any) {
-        console.warn("Contact notification email failed:", mailErr?.message ?? mailErr);
+        logger.warn("Contact notification email failed:", mailErr?.message ?? mailErr);
       }
     }
 
@@ -153,7 +154,7 @@ export const createContact = async (
       contactId: newContact._id,
     });
   } catch (err: any) {
-    console.error("createContact error:", err?.message ?? err);
+    logger.error("createContact error:", err?.message ?? err);
     next(err);
   }
 };

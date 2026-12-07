@@ -1,5 +1,15 @@
 import { z } from "zod";
 
+const SAFE_IMAGE_URL_RE = /^(?:https?:\/\/|\/assets\/|data:image\/(?:png|jpe?g|webp|gif|avif);base64,)/i;
+const SafeImageUrl = z
+  .string()
+  .trim()
+  .min(1, "Image URL is required")
+  .refine(
+    (val) => SAFE_IMAGE_URL_RE.test(val),
+    "Image must be an https://, http://, /assets/, or base64 data:image URL"
+  );
+
 export const RoomTypeDTO = z.object({
   roomKey: z.string().max(64).optional(),
   type: z
@@ -40,8 +50,8 @@ export const HotelCoordinatesDTO = z
 export const CreateHotelDTO = z.object({
   name: z.string().min(1, "Hotel name is required"),
   location: z.string().min(1, "Location is required"),
-  image: z.string().min(1, "Cover image is required"),
-  images: z.array(z.string().min(1)).optional(),
+  image: SafeImageUrl,
+  images: z.array(SafeImageUrl).optional(),
   price: z.coerce.number().min(1).optional(),
   description: z.string().min(5, "Description must be at least 5 characters"),
   amenities: z.array(z.string()).optional(),

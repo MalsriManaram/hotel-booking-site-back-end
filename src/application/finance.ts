@@ -1,7 +1,16 @@
 import { Request, Response, NextFunction } from "express";
 import Booking from "../infrastructure/schemas/Booking";
 import Hotel from "../infrastructure/schemas/Hotel";
-import { getPlatformSettings } from "../infrastructure/schemas/PlatformSettings";
+import {
+  getPlatformSettings,
+  invalidatePlatformSettingsCache,
+  PlatformAiMode,
+} from "../infrastructure/schemas/PlatformSettings";
+import {
+  getDailyAiUsage,
+  isGeminiConfigured,
+  resolveEffectiveAiConfig,
+} from "./gemini";
 import NotFoundError from "../domain/errors/not-found-error";
 import ValidationError from "../domain/errors/validation-error";
 
@@ -395,6 +404,76 @@ export const settleHotelDueCommissions = async (
       message: `Settled ${result.modifiedCount} due booking commission(s) for ${hotel.name}`,
       modifiedCount: result.modifiedCount,
       settlementReference,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+const VALID_AI_MODES: PlatformAiMode[] = ["auto", "minimal", "full", "off"];
+
+export const getAdminAiSettings = async (
+  _req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const config = await resolveEffectiveAiConfig();
+    res.status(200).json({
+      aiMode: config.configuredMode,
+      effectiveMode: config.effectiveMode,
+      dailyAiCallLimit: config.dailyAiCallLimit,
+      geminiKeyConfigured: isGeminiConfigured(),
+      usage: config.usage,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const updateAdminAiSettings = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const settings: any = await getPlatformSettings();
+
+    if (req.body?.aiMode !== undefined) {
+      const mode = String(req.body.aiMode).trim().toLowerCase() as PlatformAiMode;
+      if (!VALID_AI_MODES.includes(mode)) {
+        throw new ValidationError(
+          `aiMode must be one of: ${VALID_AI_MODES.join(", ")}`
+        );
+      }
+      settings.aiMode = mode;
+    }
+
+    if (req.body?.dailyAiCallLimit !== undefined) {
+      const limit = Number(req.body.dailyAiCallLimit);
+      if (!Number.isFinite(limit) || limit < 0 || limit > 50000) {
+        throw new ValidationError(
+          "dailyAiCallLimit must be a number between 0 (unlimited) and 50,000"
+        );
+      }
+      settings.dailyAiCallLimit = Math.floor(limit);
+    }
+
+    settings.updatedBy = (req as any)?.auth?.userId || null;
+    await settings.save();
+    invalidatePlatformSettingsCache();
+
+    const usage = getDailyAiUsage(settings.dailyAiCallLimit);
+    res.status(200).json({
+      message: `AI budget mode updated to "${settings.aiMode}"`,
+      aiMode: settings.aiMode,
+      effectiveMode:
+        settings.aiMode === "off" || usage.budgetExhausted
+          ? "off"
+          : settings.aiMode,
+      dailyAiCallLimit: settings.dailyAiCallLimit,
+      geminiKeyConfigured: isGeminiConfigured(),
+      usage,
     });
   } catch (error) {
     next(error);

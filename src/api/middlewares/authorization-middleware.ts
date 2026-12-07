@@ -1,7 +1,8 @@
 import { Request, Response, NextFunction } from "express";
-import { clerkClient } from "@clerk/express";
+import { clerkClient, getAuth } from "@clerk/express";
 import ForbiddenError from "../../domain/errors/forbidden-error";
 import UnauthorizedError from "../../domain/errors/unauthorized-error";
+import { getRequestUserId } from "./authentication-middleware";
 
 export type AppRole = "admin" | "hotel_partner" | "user";
 
@@ -21,8 +22,14 @@ function normalizeRole(raw: unknown): AppRole | null {
 }
 
 export const getUserRole = async (req: Request): Promise<AppRole> => {
-  const auth = (req as any)?.auth;
-  const userId: string | undefined = auth?.userId;
+  let auth: any = (req as any)?.auth;
+  try {
+    const clerkAuth = getAuth(req);
+    if (clerkAuth?.userId) auth = clerkAuth;
+  } catch {
+    // fallback to req.auth
+  }
+  const userId: string | undefined = auth?.userId || getRequestUserId(req) || undefined;
   if (!userId) return "user";
 
   const claims = auth?.sessionClaims;
@@ -71,7 +78,7 @@ export const isAdmin = async (
   next: NextFunction
 ) => {
   try {
-    const userId = (req as any)?.auth?.userId;
+    const userId = getRequestUserId(req);
     if (!userId) {
       return next(new UnauthorizedError("Authentication required"));
     }
@@ -93,7 +100,7 @@ export const isHotelPartner = async (
   next: NextFunction
 ) => {
   try {
-    const userId = (req as any)?.auth?.userId;
+    const userId = getRequestUserId(req);
     if (!userId) {
       return next(new UnauthorizedError("Authentication required"));
     }

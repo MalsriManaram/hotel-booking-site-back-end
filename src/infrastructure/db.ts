@@ -1,23 +1,33 @@
 import mongoose from "mongoose";
+import logger from "./logger";
 
+let connectionPromise: Promise<typeof mongoose> | null = null;
 
-const connectDB = async () => {
-    try {
-
-        const MONGODB_URL = process.env.MONGODB_URL;
-
-        if (!MONGODB_URL) {
-            throw new Error("MONGODB_URL is not set");
-        }
-
-        await mongoose.connect(MONGODB_URL);
-        console.log("Connected to the database...");
-
-    } catch (error) {
-        console.log("Error connecting to the database...");
-        console.log(error);
-       
+const connectDB = async (): Promise<boolean> => {
+  try {
+    if (mongoose.connection.readyState === 1) {
+      return true;
     }
+
+    const MONGODB_URL = process.env.MONGODB_URL;
+    if (!MONGODB_URL) {
+      throw new Error("MONGODB_URL is not set");
+    }
+
+    if (!connectionPromise) {
+      connectionPromise = mongoose.connect(MONGODB_URL, {
+        serverSelectionTimeoutMS: 5000,
+      });
+    }
+
+    await connectionPromise;
+    logger.info("Connected to the database.");
+    return Number(mongoose.connection.readyState) === 1;
+  } catch (error) {
+    connectionPromise = null;
+    logger.error("Error connecting to the database:", error);
+    return false;
+  }
 };
 
 export default connectDB;
