@@ -36,7 +36,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.markBookingRefundedAdmin = exports.updateBookingStatusAdmin = exports.getAllBookings = exports.cancelBooking = exports.getBookingsbyUserId = exports.getPartnerBookings = exports.getBookingsbyHotelId = exports.submitPaymentProof = exports.createBooking = exports.validatePromoEndpoint = exports.evaluatePromoCode = void 0;
+exports.deleteBookingAdmin = exports.markBookingRefundedAdmin = exports.updateBookingStatusAdmin = exports.getAllBookings = exports.cancelBooking = exports.getBookingsbyUserId = exports.getPartnerBookings = exports.getBookingsbyHotelId = exports.submitPaymentProof = exports.createBooking = exports.validatePromoEndpoint = exports.evaluatePromoCode = void 0;
 const mongoose_1 = __importDefault(require("mongoose"));
 const Booking_1 = __importDefault(require("../infrastructure/schemas/Booking"));
 const Hotel_1 = __importStar(require("../infrastructure/schemas/Hotel"));
@@ -748,3 +748,20 @@ const markBookingRefundedAdmin = async (req, res, next) => {
     }
 };
 exports.markBookingRefundedAdmin = markBookingRefundedAdmin;
+const deleteBookingAdmin = async (req, res, next) => {
+    try {
+        const { id } = req.params;
+        const deleted = await Booking_1.default.findByIdAndDelete(id);
+        if (!deleted) {
+            throw new not_found_error_1.default("Reservation not found");
+        }
+        res.status(200).json({
+            message: `Reservation ${deleted.bookingRef || id} permanently deleted`,
+            bookingId: String(deleted._id),
+        });
+    }
+    catch (error) {
+        next(error);
+    }
+};
+exports.deleteBookingAdmin = deleteBookingAdmin;

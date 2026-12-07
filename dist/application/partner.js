@@ -86,17 +86,13 @@ const getMyPartnerStatus = async (req, res, next) => {
 exports.getMyPartnerStatus = getMyPartnerStatus;
 const submitPartnerApplication = async (req, res, next) => {
     try {
-        const userId = req?.auth?.userId || null;
-        // Strictly block signed-in normal guest users (or admins/partners) from self-registering as a partner
-        if (userId) {
-            const role = await (0, authorization_middleware_1.getUserRole)(req);
-            if (role === "hotel_partner") {
-                throw new validation_error_1.default("Your account is already an approved Hotel Partner.");
-            }
-            if (role === "admin") {
-                throw new validation_error_1.default("Admin accounts cannot submit partner applications.");
-            }
-            throw new forbidden_error_1.default("Normal guest accounts cannot register as Hotel Partners. Please sign out and submit a business partnership inquiry, or contact StayLux Admin.");
+        const userId = req?.auth?.userId;
+        if (!userId) {
+            throw new forbidden_error_1.default("Please sign in with your Partner account to submit an inquiry.");
+        }
+        const role = await (0, authorization_middleware_1.getUserRole)(req);
+        if (role !== "hotel_partner") {
+            throw new forbidden_error_1.default("Property partnership inquiries are available exclusively to signed-in Hotel Partner accounts.");
         }
         const parsed = PartnerApplicationDTO.safeParse(req.body);
         if (!parsed.success) {
@@ -110,18 +106,18 @@ const submitPartnerApplication = async (req, res, next) => {
             status: "pending",
         });
         if (existingPending) {
-            throw new validation_error_1.default("A partnership inquiry for this business email is already under Admin review.");
+            throw new validation_error_1.default("A property partnership inquiry for this business email is already under review.");
         }
         const resolvedApplicantEmail = (parsed.data.applicantEmail || "").trim() || parsed.data.contactEmail;
         const created = await PartnerApplication_1.default.create({
-            userId: null,
+            userId,
             ...parsed.data,
             applicantEmail: resolvedApplicantEmail,
             whatsappNumber: parsed.data.whatsappNumber.replace(/[^0-9+]/g, ""),
             status: "pending",
         });
         res.status(201).json({
-            message: "Property partnership inquiry submitted! StayLux Admin will verify your property and issue your dedicated Partner Portal credentials.",
+            message: "Property partnership inquiry submitted! Our team will review your property details shortly.",
             application: created,
         });
     }

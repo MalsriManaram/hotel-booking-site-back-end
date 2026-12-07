@@ -110,19 +110,15 @@ export const submitPartnerApplication = async (
   next: NextFunction
 ) => {
   try {
-    const userId = (req as any)?.auth?.userId || null;
+    const userId = (req as any)?.auth?.userId;
+    if (!userId) {
+      throw new ForbiddenError("Please sign in with your Partner account to submit an inquiry.");
+    }
 
-    // Strictly block signed-in normal guest users (or admins/partners) from self-registering as a partner
-    if (userId) {
-      const role = await getUserRole(req);
-      if (role === "hotel_partner") {
-        throw new ValidationError("Your account is already an approved Hotel Partner.");
-      }
-      if (role === "admin") {
-        throw new ValidationError("Admin accounts cannot submit partner applications.");
-      }
+    const role = await getUserRole(req);
+    if (role !== "hotel_partner") {
       throw new ForbiddenError(
-        "Normal guest accounts cannot register as Hotel Partners. Please sign out and submit a business partnership inquiry, or contact StayLux Admin."
+        "Property partnership inquiries are available exclusively to signed-in Hotel Partner accounts."
       );
     }
 
@@ -145,7 +141,7 @@ export const submitPartnerApplication = async (
     });
     if (existingPending) {
       throw new ValidationError(
-        "A partnership inquiry for this business email is already under Admin review."
+        "A property partnership inquiry for this business email is already under review."
       );
     }
 
@@ -153,7 +149,7 @@ export const submitPartnerApplication = async (
       (parsed.data.applicantEmail || "").trim() || parsed.data.contactEmail;
 
     const created = await PartnerApplication.create({
-      userId: null,
+      userId,
       ...parsed.data,
       applicantEmail: resolvedApplicantEmail,
       whatsappNumber: parsed.data.whatsappNumber.replace(/[^0-9+]/g, ""),
@@ -162,7 +158,7 @@ export const submitPartnerApplication = async (
 
     res.status(201).json({
       message:
-        "Property partnership inquiry submitted! StayLux Admin will verify your property and issue your dedicated Partner Portal credentials.",
+        "Property partnership inquiry submitted! Our team will review your property details shortly.",
       application: created,
     });
   } catch (error) {

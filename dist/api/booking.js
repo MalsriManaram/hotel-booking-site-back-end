@@ -37,4 +37,7 @@ bookingRouter
 bookingRouter
     .route("/:id/refund")
     .patch((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, booking_1.markBookingRefundedAdmin);
+bookingRouter
+    .route("/:id")
+    .delete((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, booking_1.deleteBookingAdmin);
 exports.default = bookingRouter;

@@ -9,6 +9,7 @@ import {
   getPartnerBookings,
   updateBookingStatusAdmin,
   markBookingRefundedAdmin,
+  deleteBookingAdmin,
   validatePromoEndpoint,
 } from "./../application/booking";
 import { isAuthenticated } from "./middlewares/authentication-middleware";
@@ -61,5 +62,8 @@ bookingRouter
     isAdmin,
     markBookingRefundedAdmin
   );
+bookingRouter
+  .route("/:id")
+  .delete(validateObjectId("id"), isAuthenticated, isAdmin, deleteBookingAdmin);
 
 export default bookingRouter;

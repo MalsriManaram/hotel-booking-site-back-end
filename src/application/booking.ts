@@ -931,3 +931,24 @@ export const markBookingRefundedAdmin = async (
     next(error);
   }
 };
+
+export const deleteBookingAdmin = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const { id } = req.params;
+    const deleted = await Booking.findByIdAndDelete(id);
+    if (!deleted) {
+      throw new NotFoundError("Reservation not found");
+    }
+
+    res.status(200).json({
+      message: `Reservation ${deleted.bookingRef || id} permanently deleted`,
+      bookingId: String(deleted._id),
+    });
+  } catch (error) {
+    next(error);
+  }
+};

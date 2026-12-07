@@ -21,7 +21,7 @@ partnerRouter
   .delete(isAuthenticated, isHotelPartner, deleteMyPartnerProfile);
 partnerRouter
   .route("/apply")
-  .post(partnerApplyLimiter, submitPartnerApplication);
+  .post(partnerApplyLimiter, isAuthenticated, isHotelPartner, submitPartnerApplication);
 
 partnerRouter
   .route("/admin")
