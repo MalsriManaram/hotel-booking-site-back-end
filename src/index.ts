@@ -40,7 +40,12 @@ app.set("trust proxy", 1);
 
 const normalizeOrigin = (url: string) => url.trim().replace(/\/+$/, "");
 
+const DEFAULT_PROD_ORIGINS = [
+  "https://staylux-hotel-booking-system-malsri.netlify.app",
+];
+
 const configuredOrigins = [
+  ...DEFAULT_PROD_ORIGINS,
   ...(process.env.FRONTEND_URL ? process.env.FRONTEND_URL.split(",") : []),
   ...(process.env.ALLOWED_ORIGINS
     ? process.env.ALLOWED_ORIGINS.split(",")
@@ -81,6 +86,7 @@ app.use(
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
+    optionsSuccessStatus: 204,
   })
 );
 
@@ -119,21 +125,21 @@ app.use("/api/site-content", siteContentRouter);
 app.use("/api/account", accountRouter);
 
 app.use(GlobalErrorHandlingMiddleware);
-connectDB().then((connected) => {
-  if (!connected) return;
-  Promise.allSettled([
-    ensureDefaultSiteContent(),
-    getPlatformSettings(),
-    ensureDefaultFaqs(),
-    ensureDefaultDestinations(),
-    ensureExistingHotelsPartnerReady(),
-  ]).catch((err) => {
-    logger.warn("Startup default content seed warning:", err?.message ?? err);
-  });
-});
 
 const PORT = process.env.PORT || 8000;
 if (!process.env.VERCEL) {
+  connectDB().then((connected) => {
+    if (!connected) return;
+    Promise.allSettled([
+      ensureDefaultSiteContent(),
+      getPlatformSettings(),
+      ensureDefaultFaqs(),
+      ensureDefaultDestinations(),
+      ensureExistingHotelsPartnerReady(),
+    ]).catch((err) => {
+      logger.warn("Startup default content seed warning:", err?.message ?? err);
+    });
+  });
   app.listen(PORT, () => logger.info(`Server is running on port ${PORT}`));
 }
 

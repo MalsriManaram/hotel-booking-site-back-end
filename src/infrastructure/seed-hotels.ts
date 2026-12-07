@@ -41,7 +41,22 @@ export async function ensureExistingHotelsPartnerReady() {
       return;
     }
 
-    const existingHotels = await Hotel.find();
+    // Fast short-circuit on Vercel serverless cold starts when all hotels are already upgraded
+    const needsBackfill = await Hotel.exists({
+      $or: [
+        { approvalStatus: { $exists: false } },
+        { whatsappNumber: { $in: [null, ""] } },
+        { "payoutBankDetails.accountNumber": { $in: [null, ""] } },
+        { "roomTypes.0.roomKey": { $exists: false } },
+      ],
+    });
+    if (!needsBackfill) {
+      return;
+    }
+
+    const existingHotels = await Hotel.find().select(
+      "name description price rating whatsappNumber contactEmail contactPhone payoutBankDetails approvalStatus isListed coordinates amenities tags policies roomTypes"
+    );
     const sampleByName = new Map(
       SAMPLE_HOTELS.map((s) => [s.name.toLowerCase(), s])
     );

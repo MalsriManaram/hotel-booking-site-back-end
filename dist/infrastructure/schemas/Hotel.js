@@ -3,19 +3,41 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.PUBLIC_HOTEL_FILTER = void 0;
+exports.slugifyRoomKey = slugifyRoomKey;
+exports.normalizeRoomTypes = normalizeRoomTypes;
 exports.buildDefaultRoomTypes = buildDefaultRoomTypes;
 exports.inferSmartTags = inferSmartTags;
 exports.normalizeHotelDoc = normalizeHotelDoc;
 const mongoose_1 = __importDefault(require("mongoose"));
 const roomTypeSchema = new mongoose_1.default.Schema({
+    roomKey: {
+        type: String,
+        trim: true,
+        lowercase: true,
+    },
     type: {
         type: String,
-        enum: ["single", "double", "deluxe", "suite"],
-        required: true,
+        enum: [
+            "single",
+            "double",
+            "twin",
+            "deluxe",
+            "suite",
+            "family",
+            "villa",
+            "custom",
+        ],
+        default: "custom",
     },
     name: {
         type: String,
         required: true,
+    },
+    description: {
+        type: String,
+        default: "",
+        trim: true,
     },
     price: {
         type: Number,
@@ -35,9 +57,51 @@ const roomTypeSchema = new mongoose_1.default.Schema({
     totalRooms: {
         type: Number,
         default: 4,
-        min: 1,
+        min: 0,
+    },
+    isActive: {
+        type: Boolean,
+        default: true,
     },
 }, { _id: false });
+function slugifyRoomKey(raw) {
+    return String(raw || "room")
+        .toLowerCase()
+        .trim()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "") || "room";
+}
+function normalizeRoomTypes(roomTypes, fallbackBasePrice = 100) {
+    const source = Array.isArray(roomTypes) && roomTypes.length > 0
+        ? roomTypes
+        : buildDefaultRoomTypes(fallbackBasePrice);
+    const usedKeys = new Set();
+    return source.map((rt, index) => {
+        const rawKey = rt.roomKey
+            ? slugifyRoomKey(rt.roomKey)
+            : usedKeys.has(slugifyRoomKey(rt.type || ""))
+                ? slugifyRoomKey(rt.name || `${rt.type || "room"}-${index + 1}`)
+                : slugifyRoomKey(rt.type || rt.name || `room-${index + 1}`);
+        let uniqueKey = rawKey;
+        let suffix = 2;
+        while (usedKeys.has(uniqueKey)) {
+            uniqueKey = `${rawKey}-${suffix}`;
+            suffix += 1;
+        }
+        usedKeys.add(uniqueKey);
+        return {
+            roomKey: uniqueKey,
+            type: rt.type || "custom",
+            name: rt.name || "Standard Room",
+            description: rt.description || "",
+            price: Math.max(0, Number(rt.price) || fallbackBasePrice),
+            capacityAdults: Math.max(1, Number(rt.capacityAdults) || 2),
+            capacityChildren: Math.max(0, Number(rt.capacityChildren) || 0),
+            totalRooms: Math.max(0, Number(rt.totalRooms ?? 4)),
+            isActive: rt.isActive !== false,
+        };
+    });
+}
 const hotelSchema = new mongoose_1.default.Schema({
     name: {
         type: String,
@@ -78,14 +142,7 @@ const hotelSchema = new mongoose_1.default.Schema({
     },
     amenities: {
         type: [String],
-        default: [
-            "Free Wi-Fi",
-            "Restaurant",
-            "Flat-screen TV",
-            "Coffee maker",
-            "Air Conditioning",
-            "24/7 Front Desk",
-        ],
+        default: [],
     },
     roomTypes: {
         type: [roomTypeSchema],
@@ -104,41 +161,123 @@ const hotelSchema = new mongoose_1.default.Schema({
         type: [String],
         default: [],
     },
+    ownerId: {
+        type: String,
+        default: null,
+        index: true,
+    },
+    whatsappNumber: {
+        type: String,
+        default: "",
+        trim: true,
+    },
+    contactEmail: {
+        type: String,
+        default: "",
+        trim: true,
+    },
+    contactPhone: {
+        type: String,
+        default: "",
+        trim: true,
+    },
+    // Partner payout bank details (strictly Admin & owning Partner only; never returned publicly)
+    payoutBankDetails: {
+        bankName: { type: String, default: "", trim: true },
+        branchName: { type: String, default: "", trim: true },
+        accountName: { type: String, default: "", trim: true },
+        accountNumber: { type: String, default: "", trim: true },
+        swiftCode: { type: String, default: "", trim: true },
+    },
+    approvalStatus: {
+        type: String,
+        enum: ["pending", "approved", "rejected", "suspended"],
+        default: "approved",
+        index: true,
+    },
+    rejectionReason: {
+        type: String,
+        default: "",
+        trim: true,
+    },
+    isListed: {
+        type: Boolean,
+        default: true,
+    },
+    commissionRate: {
+        type: Number,
+        default: null,
+        min: 0,
+        max: 50,
+    },
+    // Persisted AI review summary so Gemini does not re-generate after restarts
+    aiReviewSummary: {
+        type: String,
+        default: "",
+    },
+    aiReviewSummaryKey: {
+        type: String,
+        default: "",
+    },
 }, { timestamps: true });
+hotelSchema.index({ approvalStatus: 1, isListed: 1, createdAt: -1 });
+exports.PUBLIC_HOTEL_FILTER = {
+    $and: [
+        {
+            $or: [
+                { approvalStatus: "approved" },
+                { approvalStatus: { $exists: false } },
+            ],
+        },
+        { isListed: { $ne: false } },
+    ],
+};
 function buildDefaultRoomTypes(basePrice) {
     const base = Math.max(1, Math.round(basePrice || 100));
     return [
         {
+            roomKey: "single",
             type: "single",
             name: "Classic Single Room",
+            description: "",
             price: base,
             capacityAdults: 2,
             capacityChildren: 1,
             totalRooms: 5,
+            isActive: true,
         },
         {
+            roomKey: "double",
             type: "double",
             name: "Superior Double Room",
+            description: "",
             price: Math.round(base * 1.3),
             capacityAdults: 3,
             capacityChildren: 2,
             totalRooms: 5,
+            isActive: true,
         },
         {
+            roomKey: "deluxe",
             type: "deluxe",
             name: "Deluxe Panoramic Room",
+            description: "",
             price: Math.round(base * 1.65),
             capacityAdults: 4,
             capacityChildren: 2,
             totalRooms: 3,
+            isActive: true,
         },
         {
+            roomKey: "suite",
             type: "suite",
             name: "Executive Luxury Suite",
+            description: "",
             price: Math.round(base * 2.15),
             capacityAdults: 5,
             capacityChildren: 3,
             totalRooms: 2,
+            isActive: true,
         },
     ];
 }
@@ -170,38 +309,60 @@ function inferSmartTags(hotel) {
     }
     return tags.slice(0, 3);
 }
-function normalizeHotelDoc(doc) {
+function normalizeHotelDoc(doc, options) {
     if (!doc)
         return null;
+    const includePrivate = typeof options === "object" && options !== null
+        ? Boolean(options.includePrivateContact)
+        : false;
     const obj = typeof doc.toObject === "function" ? doc.toObject() : { ...doc };
     const basePrice = Number(obj.price) || 100;
-    if (!obj.roomTypes || obj.roomTypes.length === 0) {
-        obj.roomTypes = buildDefaultRoomTypes(basePrice);
-    }
-    if (!obj.amenities || obj.amenities.length === 0) {
-        obj.amenities = [
-            "Free Wi-Fi",
-            "Restaurant",
-            "Flat-screen TV",
-            "Coffee maker",
-            "Air Conditioning",
-            "24/7 Front Desk",
-        ];
-    }
+    obj.roomTypes =
+        Array.isArray(obj.roomTypes) && obj.roomTypes.length > 0
+            ? normalizeRoomTypes(obj.roomTypes, basePrice)
+            : [];
+    obj.amenities = Array.isArray(obj.amenities)
+        ? obj.amenities.map((a) => String(a || "").trim()).filter(Boolean)
+        : [];
     if (!obj.images || obj.images.length === 0) {
         obj.images = obj.image ? [obj.image] : [];
     }
     else if (obj.image && !obj.images.includes(obj.image)) {
         obj.images = [obj.image, ...obj.images];
     }
-    if (!obj.policies) {
-        obj.policies = {
-            checkIn: "14:00",
-            checkOut: "11:00",
-            freeCancellationHours: 48,
+    obj.policies = obj.policies || {};
+    obj.tags = Array.isArray(obj.tags)
+        ? obj.tags.map((t) => String(t || "").trim()).filter(Boolean)
+        : [];
+    if (!obj.approvalStatus)
+        obj.approvalStatus = "approved";
+    if (obj.isListed === undefined)
+        obj.isListed = true;
+    if (includePrivate) {
+        if (obj.whatsappNumber === undefined)
+            obj.whatsappNumber = "";
+        if (obj.contactEmail === undefined)
+            obj.contactEmail = "";
+        if (obj.contactPhone === undefined)
+            obj.contactPhone = "";
+        if (obj.commissionRate === undefined)
+            obj.commissionRate = null;
+        obj.payoutBankDetails = {
+            bankName: obj.payoutBankDetails?.bankName || "",
+            branchName: obj.payoutBankDetails?.branchName || "",
+            accountName: obj.payoutBankDetails?.accountName || "",
+            accountNumber: obj.payoutBankDetails?.accountNumber || "",
+            swiftCode: obj.payoutBankDetails?.swiftCode || "",
         };
     }
-    obj.tags = inferSmartTags(obj);
+    else {
+        // Admin-mediated privacy wall: strip direct hotel contact & payout details from public guest APIs
+        delete obj.whatsappNumber;
+        delete obj.contactEmail;
+        delete obj.contactPhone;
+        delete obj.payoutBankDetails;
+        delete obj.commissionRate;
+    }
     return obj;
 }
 exports.default = mongoose_1.default.model("Hotel", hotelSchema);

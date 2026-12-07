@@ -36,17 +36,33 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.getAdminDashboardStats = exports.updateHotel = exports.deleteHotel = exports.createHotel = exports.getHotelAvailability = exports.getHotelById = exports.getHotelLocations = exports.getAllHotels = void 0;
+exports.getAdminDashboardStats = exports.updateHotelApproval = exports.updateHotel = exports.deleteHotel = exports.createHotel = exports.getHotelAvailability = exports.getHotelById = exports.getHotelLocations = exports.getAdminAllHotels = exports.getAllHotels = void 0;
 const Hotel_1 = __importStar(require("./../infrastructure/schemas/Hotel"));
+const seed_hotels_1 = require("../infrastructure/seed-hotels");
+const logger_1 = __importDefault(require("../infrastructure/logger"));
 const Booking_1 = __importDefault(require("../infrastructure/schemas/Booking"));
 const Contact_1 = __importDefault(require("../infrastructure/schemas/Contact"));
+const PartnerApplication_1 = __importDefault(require("../infrastructure/schemas/PartnerApplication"));
 const not_found_error_1 = __importDefault(require("../domain/errors/not-found-error"));
 const validation_error_1 = __importDefault(require("../domain/errors/validation-error"));
 const hotel_1 = require("../domain/dtos/hotel");
 const embedding_1 = require("./embedding");
+const hotel_filters_1 = require("./hotel-filters");
+const booking_helpers_1 = require("./booking-helpers");
+const authorization_middleware_1 = require("../api/middlewares/authorization-middleware");
+const availability_1 = require("./availability");
 const getAllHotels = async (req, res, next) => {
     try {
-        const hotels = await Hotel_1.default.find().sort({ createdAt: -1 });
+        await (0, seed_hotels_1.ensureExistingHotelsPartnerReady)();
+        const limitParam = Number(req.query.limit);
+        const pageParam = Number(req.query.page);
+        const query = Hotel_1.default.find(Hotel_1.PUBLIC_HOTEL_FILTER).sort({ createdAt: -1 }).lean();
+        if (Number.isFinite(limitParam) && limitParam > 0) {
+            const safeLimit = Math.min(100, Math.floor(limitParam));
+            const safePage = Number.isFinite(pageParam) && pageParam > 0 ? Math.floor(pageParam) : 1;
+            query.skip((safePage - 1) * safeLimit).limit(safeLimit);
+        }
+        const hotels = await query;
         res.status(200).json(hotels.map(Hotel_1.normalizeHotelDoc));
     }
     catch (error) {
@@ -54,9 +70,23 @@ const getAllHotels = async (req, res, next) => {
     }
 };
 exports.getAllHotels = getAllHotels;
-const getHotelLocations = async (req, res, next) => {
+const getAdminAllHotels = async (_req, res, next) => {
     try {
-        const hotels = await Hotel_1.default.find({}, { location: 1 });
+        await (0, seed_hotels_1.ensureExistingHotelsPartnerReady)();
+        const hotels = await Hotel_1.default.find().sort({ createdAt: -1 });
+        res
+            .status(200)
+            .json(hotels.map((h) => (0, Hotel_1.normalizeHotelDoc)(h, { includePrivateContact: true })));
+    }
+    catch (error) {
+        next(error);
+    }
+};
+exports.getAdminAllHotels = getAdminAllHotels;
+const getHotelLocations = async (_req, res, next) => {
+    try {
+        await (0, seed_hotels_1.ensureExistingHotelsPartnerReady)();
+        const hotels = await Hotel_1.default.find(Hotel_1.PUBLIC_HOTEL_FILTER, { location: 1 });
         const countries = new Set();
         hotels.forEach((h) => {
             if (!h.location)
@@ -75,62 +105,75 @@ const getHotelLocations = async (req, res, next) => {
 exports.getHotelLocations = getHotelLocations;
 const getHotelById = async (req, res, next) => {
     try {
+        await (0, seed_hotels_1.ensureExistingHotelsPartnerReady)();
         const hotelId = req.params.id;
         const hotel = await Hotel_1.default.findById(hotelId);
         if (!hotel) {
             throw new not_found_error_1.default("Hotel not found");
         }
-        res.status(200).json((0, Hotel_1.normalizeHotelDoc)(hotel));
+        const isPubliclyVisible = (!hotel.approvalStatus || hotel.approvalStatus === "approved") &&
+            hotel.isListed !== false;
+        const userId = req?.auth?.userId;
+        const isOwner = Boolean(userId && hotel.ownerId && hotel.ownerId === userId);
+        const isAdminReq = userId ? await (0, authorization_middleware_1.checkIsAdminRequest)(req) : false;
+        if (!isPubliclyVisible && !isOwner && !isAdminReq) {
+            throw new not_found_error_1.default("Hotel not found");
+        }
+        res
+            .status(200)
+            .json((0, Hotel_1.normalizeHotelDoc)(hotel, {
+            includePrivateContact: isOwner || isAdminReq,
+        }));
     }
     catch (error) {
         next(error);
     }
 };
 exports.getHotelById = getHotelById;
-// Privacy-safe public endpoint returning ONLY date & room-type availability (zero guest PII)
 const getHotelAvailability = async (req, res, next) => {
     try {
+        await (0, seed_hotels_1.ensureExistingHotelsPartnerReady)();
         const hotelId = req.params.id;
         const hotelDoc = await Hotel_1.default.findById(hotelId);
         if (!hotelDoc) {
             throw new not_found_error_1.default("Hotel not found");
         }
         const hotel = (0, Hotel_1.normalizeHotelDoc)(hotelDoc);
-        const roomTypes = hotel.roomTypes || (0, Hotel_1.buildDefaultRoomTypes)(hotel.price);
-        const activeBookings = await Booking_1.default.find({
-            hotelId,
-            status: { $ne: "Canceled" },
-            departureDate: { $gte: new Date(Date.now() - 86400000) },
-        }, { arrivalDate: 1, departureDate: 1, roomType: 1 });
-        // Count booked rooms per YYYY-MM-DD per roomType
-        const dateRoomCounts = {};
-        for (const b of activeBookings) {
-            const start = new Date(b.arrivalDate);
-            const end = new Date(b.departureDate);
-            start.setHours(0, 0, 0, 0);
-            end.setHours(0, 0, 0, 0);
-            const cursor = new Date(start);
-            // Hotel night occupancy runs from arrivalDate up to (departureDate - 1 night)
-            while (cursor < end) {
-                const key = cursor.toISOString().slice(0, 10);
-                if (!dateRoomCounts[key])
-                    dateRoomCounts[key] = {};
-                const rType = (b.roomType || "single").toLowerCase();
-                dateRoomCounts[key][rType] = (dateRoomCounts[key][rType] || 0) + 1;
-                cursor.setDate(cursor.getDate() + 1);
-            }
-        }
+        const roomTypes = Array.isArray(hotel.roomTypes) ? hotel.roomTypes : [];
+        const today = (0, availability_1.startOfDay)(new Date());
+        const horizonEnd = new Date(today);
+        horizonEnd.setDate(horizonEnd.getDate() + 180);
+        const checkInParam = req.query.checkIn ? (0, availability_1.startOfDay)(String(req.query.checkIn)) : null;
+        const checkOutParam = req.query.checkOut ? (0, availability_1.startOfDay)(String(req.query.checkOut)) : null;
+        const queryStart = checkInParam && !isNaN(checkInParam.getTime()) && checkInParam < today
+            ? checkInParam
+            : today;
+        const queryEnd = checkOutParam && !isNaN(checkOutParam.getTime()) && checkOutParam > horizonEnd
+            ? checkOutParam
+            : horizonEnd;
+        const { bookedByDate, blockedByDate } = await (0, availability_1.computeNightlyOccupancyMap)(hotelId, roomTypes, queryStart, queryEnd);
         const unavailableDatesByRoomType = {};
+        const remainingByDateAndRoomKey = {};
         for (const rt of roomTypes) {
-            unavailableDatesByRoomType[rt.type] = [];
+            unavailableDatesByRoomType[rt.roomKey || rt.type] = [];
         }
+        const allDates = new Set([
+            ...Object.keys(bookedByDate),
+            ...Object.keys(blockedByDate),
+        ]);
         const fullyBookedDates = [];
-        for (const [dateKey, counts] of Object.entries(dateRoomCounts)) {
+        for (const dateKey of allDates) {
             let allTypesFull = true;
+            remainingByDateAndRoomKey[dateKey] = {};
             for (const rt of roomTypes) {
-                const bookedCount = counts[rt.type] || 0;
-                if (bookedCount >= (rt.totalRooms || 1)) {
-                    unavailableDatesByRoomType[rt.type].push(dateKey);
+                const key = rt.roomKey || rt.type;
+                const total = Math.max(0, Number(rt.totalRooms) || 0);
+                const booked = bookedByDate[dateKey]?.[key] || 0;
+                const blocked = blockedByDate[dateKey]?.[key] || 0;
+                const remaining = rt.isActive === false ? 0 : Math.max(0, total - booked - blocked);
+                remainingByDateAndRoomKey[dateKey][key] = remaining;
+                if (remaining <= 0) {
+                    unavailableDatesByRoomType[key].push(dateKey);
                 }
                 else {
                     allTypesFull = false;
@@ -140,10 +183,46 @@ const getHotelAvailability = async (req, res, next) => {
                 fullyBookedDates.push(dateKey);
             }
         }
+        const availableForRangeByRoomKey = {};
+        if (checkInParam &&
+            checkOutParam &&
+            !isNaN(checkInParam.getTime()) &&
+            !isNaN(checkOutParam.getTime()) &&
+            checkOutParam > checkInParam) {
+            for (const rt of roomTypes) {
+                const key = rt.roomKey || rt.type;
+                if (rt.isActive === false) {
+                    availableForRangeByRoomKey[key] = 0;
+                    continue;
+                }
+                const total = Math.max(0, Number(rt.totalRooms) || 0);
+                let minRemaining = total;
+                const cursor = new Date(checkInParam);
+                while (cursor < checkOutParam) {
+                    const dk = (0, availability_1.toDateKey)(cursor);
+                    const booked = bookedByDate[dk]?.[key] || 0;
+                    const blocked = blockedByDate[dk]?.[key] || 0;
+                    const remaining = Math.max(0, total - booked - blocked);
+                    if (remaining < minRemaining)
+                        minRemaining = remaining;
+                    cursor.setDate(cursor.getDate() + 1);
+                }
+                availableForRangeByRoomKey[key] = minRemaining;
+            }
+        }
+        else {
+            for (const rt of roomTypes) {
+                const key = rt.roomKey || rt.type;
+                availableForRangeByRoomKey[key] =
+                    rt.isActive === false ? 0 : Math.max(0, Number(rt.totalRooms) || 0);
+            }
+        }
         res.status(200).json({
             hotelId,
             roomTypes,
             unavailableDatesByRoomType,
+            remainingByDateAndRoomKey,
+            availableForRangeByRoomKey,
             fullyBookedDates,
         });
     }
@@ -159,22 +238,18 @@ const createHotel = async (req, res, next) => {
             throw new validation_error_1.default(parsed.error.errors.map((e) => `${e.path.join(".")}: ${e.message}`).join(", "));
         }
         const data = parsed.data;
-        const roomTypes = data.roomTypes && data.roomTypes.length > 0
+        const roomTypes = (0, Hotel_1.normalizeRoomTypes)(data.roomTypes && data.roomTypes.length > 0
             ? data.roomTypes
-            : (0, Hotel_1.buildDefaultRoomTypes)(data.price || 100);
-        // Derive hotel starting price from the lowest room category price so price & roomTypes stay connected
+            : (0, Hotel_1.buildDefaultRoomTypes)(data.price || 100), data.price || 100);
         const derivedBasePrice = roomTypes.length > 0
             ? Math.min(...roomTypes.map((r) => Number(r.price) || 0).filter((p) => p > 0))
             : Number(data.price) || 100;
         const images = data.images && data.images.length > 0
             ? Array.from(new Set([data.image, ...data.images]))
             : [data.image];
-        const tags = (0, Hotel_1.inferSmartTags)({
-            description: data.description,
-            price: derivedBasePrice,
-            amenities: data.amenities,
-            tags: data.tags,
-        });
+        const tags = Array.isArray(data.tags)
+            ? data.tags.map((t) => t.trim()).filter(Boolean)
+            : [];
         const created = await Hotel_1.default.create({
             name: data.name,
             location: data.location,
@@ -182,17 +257,24 @@ const createHotel = async (req, res, next) => {
             images,
             price: derivedBasePrice,
             description: data.description,
-            amenities: data.amenities && data.amenities.length > 0
-                ? data.amenities
-                : undefined,
+            amenities: Array.isArray(data.amenities) ? data.amenities : [],
             roomTypes,
             policies: data.policies,
             coordinates: data.coordinates ?? undefined,
             tags,
+            whatsappNumber: (data.whatsappNumber || "").replace(/[^0-9+]/g, ""),
+            contactEmail: data.contactEmail || "",
+            contactPhone: data.contactPhone || "",
+            payoutBankDetails: data.payoutBankDetails,
+            isListed: data.isListed ?? true,
+            commissionRate: data.commissionRate ?? null,
+            approvalStatus: "approved",
         });
-        // Non-blocking vector sync
-        (0, embedding_1.upsertHotelVector)(created).catch((err) => console.warn("Vector sync warning on createHotel:", err?.message ?? err));
-        res.status(201).json((0, Hotel_1.normalizeHotelDoc)(created));
+        (0, hotel_filters_1.invalidateHotelFiltersCache)();
+        (0, embedding_1.upsertHotelVector)(created).catch((err) => logger_1.default.warn("Vector sync warning on createHotel:", err?.message ?? err));
+        res
+            .status(201)
+            .json((0, Hotel_1.normalizeHotelDoc)(created, { includePrivateContact: true }));
     }
     catch (error) {
         next(error);
@@ -201,12 +283,14 @@ const createHotel = async (req, res, next) => {
 exports.createHotel = createHotel;
 const deleteHotel = async (req, res, next) => {
     try {
+        await (0, seed_hotels_1.ensureExistingHotelsPartnerReady)();
         const hotelId = req.params.id;
         const deleted = await Hotel_1.default.findByIdAndDelete(hotelId);
         if (!deleted) {
             throw new not_found_error_1.default("Hotel not found");
         }
-        (0, embedding_1.removeHotelVector)(hotelId).catch((err) => console.warn("Vector cleanup warning on deleteHotel:", err?.message ?? err));
+        (0, hotel_filters_1.invalidateHotelFiltersCache)();
+        (0, embedding_1.removeHotelVector)(hotelId).catch((err) => logger_1.default.warn("Vector cleanup warning on deleteHotel:", err?.message ?? err));
         res.status(200).json({ message: "Hotel deleted successfully" });
     }
     catch (error) {
@@ -216,6 +300,7 @@ const deleteHotel = async (req, res, next) => {
 exports.deleteHotel = deleteHotel;
 const updateHotel = async (req, res, next) => {
     try {
+        await (0, seed_hotels_1.ensureExistingHotelsPartnerReady)();
         const hotelId = req.params.id;
         const parsed = hotel_1.UpdateHotelDTO.safeParse(req.body);
         if (!parsed.success) {
@@ -227,6 +312,7 @@ const updateHotel = async (req, res, next) => {
         }
         const updatePayload = { ...parsed.data };
         if (updatePayload.roomTypes && updatePayload.roomTypes.length > 0) {
+            updatePayload.roomTypes = (0, Hotel_1.normalizeRoomTypes)(updatePayload.roomTypes, existing.price || 100);
             const minRoomPrice = Math.min(...updatePayload.roomTypes
                 .map((r) => Number(r.price) || 0)
                 .filter((p) => p > 0));
@@ -237,59 +323,131 @@ const updateHotel = async (req, res, next) => {
         if (updatePayload.image && updatePayload.images) {
             updatePayload.images = Array.from(new Set([updatePayload.image, ...updatePayload.images]));
         }
+        if (typeof updatePayload.whatsappNumber === "string") {
+            updatePayload.whatsappNumber = updatePayload.whatsappNumber.replace(/[^0-9+]/g, "");
+        }
         const updated = await Hotel_1.default.findByIdAndUpdate(hotelId, updatePayload, {
             new: true,
         });
         if (updated) {
-            (0, embedding_1.upsertHotelVector)(updated).catch((err) => console.warn("Vector sync warning on updateHotel:", err?.message ?? err));
+            (0, hotel_filters_1.invalidateHotelFiltersCache)();
+            (0, embedding_1.upsertHotelVector)(updated).catch((err) => logger_1.default.warn("Vector sync warning on updateHotel:", err?.message ?? err));
         }
-        res.status(200).json((0, Hotel_1.normalizeHotelDoc)(updated));
+        res
+            .status(200)
+            .json((0, Hotel_1.normalizeHotelDoc)(updated, { includePrivateContact: true }));
     }
     catch (error) {
         next(error);
     }
 };
 exports.updateHotel = updateHotel;
-const getAdminDashboardStats = async (req, res, next) => {
+const updateHotelApproval = async (req, res, next) => {
     try {
-        const [hotelsCount, bookings, unreadContactsCount] = await Promise.all([
+        await (0, seed_hotels_1.ensureExistingHotelsPartnerReady)();
+        const hotelId = req.params.id;
+        const { approvalStatus, rejectionReason = "" } = req.body;
+        if (!["pending", "approved", "rejected", "suspended"].includes(approvalStatus)) {
+            throw new validation_error_1.default("approvalStatus must be pending, approved, rejected, or suspended");
+        }
+        const hotel = await Hotel_1.default.findById(hotelId);
+        if (!hotel) {
+            throw new not_found_error_1.default("Hotel not found");
+        }
+        hotel.approvalStatus = approvalStatus;
+        hotel.rejectionReason =
+            approvalStatus === "rejected" || approvalStatus === "suspended"
+                ? String(rejectionReason || "")
+                : "";
+        await hotel.save();
+        (0, hotel_filters_1.invalidateHotelFiltersCache)();
+        if (approvalStatus === "approved") {
+            (0, embedding_1.upsertHotelVector)(hotel).catch((err) => logger_1.default.warn("Vector sync warning on approveHotel:", err?.message ?? err));
+        }
+        else {
+            (0, embedding_1.removeHotelVector)(hotelId).catch((err) => logger_1.default.warn("Vector cleanup warning on unapproveHotel:", err?.message ?? err));
+        }
+        res.status(200).json({
+            message: `Hotel status updated to ${approvalStatus}`,
+            hotel: (0, Hotel_1.normalizeHotelDoc)(hotel, { includePrivateContact: true }),
+        });
+    }
+    catch (error) {
+        next(error);
+    }
+};
+exports.updateHotelApproval = updateHotelApproval;
+const getAdminDashboardStats = async (_req, res, next) => {
+    try {
+        const [hotelsCount, pendingHotelsCount, pendingPartnerAppsCount, bookings, unreadContactsCount,] = await Promise.all([
             Hotel_1.default.countDocuments(),
+            Hotel_1.default.countDocuments({ approvalStatus: "pending" }),
+            PartnerApplication_1.default.countDocuments({ status: "pending" }),
             Booking_1.default.find().populate({ path: "hotelId", model: "Hotel" }),
             Contact_1.default.countDocuments({ status: { $ne: "resolved" } }),
         ]);
+        if (bookings.length > 0) {
+            await (0, booking_helpers_1.syncBookingLifecycleStatuses)(bookings);
+        }
         const now = new Date();
         let totalRevenue = 0;
         let ongoingCount = 0;
         let completedCount = 0;
         let canceledCount = 0;
-        let whatsappPendingCount = 0;
+        let pendingBankVerifyCount = 0;
+        let proofSubmittedCount = 0;
+        let pendingRefundCount = 0;
+        let overduePayoutCount = 0;
         for (const b of bookings) {
-            const amount = Number(b.payment) || 0;
-            if (b.status === "Canceled") {
+            const amount = Number(b.finalAmount ?? b.payment) || 0;
+            if (b.refundStatus === "Refund_Pending") {
+                pendingRefundCount += 1;
+            }
+            if (b.payoutStatus === "Overdue") {
+                overduePayoutCount += 1;
+            }
+            if (b.status === "Canceled" ||
+                b.status === "No_Show" ||
+                b.status === "Expired") {
                 canceledCount += 1;
+                continue;
+            }
+            const isAwaitingVerification = b.status === "Pending_Payment" ||
+                b.status === "Pending_Confirmation" ||
+                b.paymentStatus === "Awaiting_Bank_Transfer" ||
+                b.paymentStatus === "Proof_Submitted" ||
+                b.paymentStatus === "Pending_WhatsApp";
+            if (isAwaitingVerification) {
+                pendingBankVerifyCount += 1;
+                if (b.paymentStatus === "Proof_Submitted") {
+                    proofSubmittedCount += 1;
+                }
+                ongoingCount += 1;
+                continue;
+            }
+            totalRevenue += amount;
+            if (b.status === "Completed" ||
+                (b.departureDate && new Date(b.departureDate) < now)) {
+                completedCount += 1;
             }
             else {
-                totalRevenue += amount;
-                if (b.status === "Completed" ||
-                    (b.departureDate && new Date(b.departureDate) < now)) {
-                    completedCount += 1;
-                }
-                else {
-                    ongoingCount += 1;
-                }
-                if (b.paymentStatus === "Pending_WhatsApp") {
-                    whatsappPendingCount += 1;
-                }
+                ongoingCount += 1;
             }
         }
         res.status(200).json({
             hotelsCount,
+            pendingHotelsCount,
+            pendingPartnerAppsCount,
             totalBookings: bookings.length,
-            totalRevenue,
+            totalRevenue: Math.round(totalRevenue * 100) / 100,
             ongoingCount,
             completedCount,
             canceledCount,
-            whatsappPendingCount,
+            pendingBankVerifyCount,
+            proofSubmittedCount,
+            pendingRefundCount,
+            overduePayoutCount,
+            whatsappPendingCount: pendingBankVerifyCount,
             unreadContactsCount,
         });
     }

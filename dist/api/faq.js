@@ -7,6 +7,7 @@ const express_1 = __importDefault(require("express"));
 const faq_1 = require("../application/faq");
 const authentication_middleware_1 = require("./middlewares/authentication-middleware");
 const authorization_middleware_1 = require("./middlewares/authorization-middleware");
+const security_middleware_1 = require("./middlewares/security-middleware");
 const faqRouter = express_1.default.Router();
 faqRouter.route("/admin").get(authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, faq_1.getAdminFaqs);
 faqRouter
@@ -15,6 +16,6 @@ faqRouter
     .post(authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, faq_1.createFaq);
 faqRouter
     .route("/:id")
-    .put(authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, faq_1.updateFaq)
-    .delete(authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, faq_1.deleteFaq);
+    .put((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, faq_1.updateFaq)
+    .delete((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, faq_1.deleteFaq);
 exports.default = faqRouter;

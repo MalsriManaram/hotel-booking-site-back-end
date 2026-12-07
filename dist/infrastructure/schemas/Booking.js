@@ -4,6 +4,12 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 const mongoose_1 = __importDefault(require("mongoose"));
+const bankAccountSubSchema = new mongoose_1.default.Schema({
+    bankName: { type: String, default: "", trim: true },
+    branchName: { type: String, default: "", trim: true },
+    accountName: { type: String, default: "", trim: true },
+    accountNumber: { type: String, default: "", trim: true },
+}, { _id: false });
 const bookingSchema = new mongoose_1.default.Schema({
     bookingRef: {
         type: String,
@@ -13,6 +19,7 @@ const bookingSchema = new mongoose_1.default.Schema({
         type: mongoose_1.default.Schema.Types.ObjectId,
         required: true,
         ref: "Hotel",
+        index: true,
     },
     userId: {
         type: String,
@@ -47,6 +54,19 @@ const bookingSchema = new mongoose_1.default.Schema({
         type: String,
         required: true,
     },
+    roomKey: {
+        type: String,
+        default: "",
+    },
+    roomName: {
+        type: String,
+        default: "",
+    },
+    roomsCount: {
+        type: Number,
+        default: 1,
+        min: 1,
+    },
     adults: {
         type: Number,
         required: true,
@@ -63,9 +83,96 @@ const bookingSchema = new mongoose_1.default.Schema({
         type: String,
         default: "",
     },
+    subtotalAmount: {
+        type: Number,
+        default: 0,
+    },
     discountAmount: {
         type: Number,
         default: 0,
+    },
+    discountFundedBy: {
+        type: String,
+        enum: ["none", "platform", "hotel"],
+        default: "none",
+    },
+    finalAmount: {
+        type: Number,
+        default: 0,
+    },
+    // Platform commission ("website cut") immutable snapshot at booking creation
+    commissionRate: {
+        type: Number,
+        default: 10,
+        min: 0,
+        max: 50,
+    },
+    commissionAmount: {
+        type: Number,
+        default: 0,
+        min: 0,
+    },
+    hotelNetAmount: {
+        type: Number,
+        default: 0,
+        min: 0,
+    },
+    // Legacy commissionStatus kept for backwards compatibility
+    commissionStatus: {
+        type: String,
+        enum: ["Pending", "Due", "Paid", "Waived"],
+        default: "Pending",
+        index: true,
+    },
+    commissionPaidAt: {
+        type: Date,
+        default: null,
+    },
+    settlementReference: {
+        type: String,
+        default: "",
+    },
+    // Merchant-of-Record Hotel Net Payout Schedule & Overdue Tracking
+    payoutStatus: {
+        type: String,
+        enum: [
+            "Pending_Payment",
+            "Escrow_Held",
+            "Payable",
+            "Overdue",
+            "Paid_To_Hotel",
+            "Voided",
+        ],
+        default: "Pending_Payment",
+        index: true,
+    },
+    payoutReleaseDate: {
+        type: Date,
+        default: null,
+    },
+    payoutDueDate: {
+        type: Date,
+        default: null,
+    },
+    payoutPaidAt: {
+        type: Date,
+        default: null,
+    },
+    payoutReference: {
+        type: String,
+        default: "",
+    },
+    payoutReminderCount: {
+        type: Number,
+        default: 0,
+    },
+    lastPayoutReminderAt: {
+        type: Date,
+        default: null,
+    },
+    payoutDisputeNote: {
+        type: String,
+        default: "",
     },
     payment: {
         type: String,
@@ -73,13 +180,45 @@ const bookingSchema = new mongoose_1.default.Schema({
     },
     paymentMethod: {
         type: String,
-        enum: ["whatsapp", "pay_at_hotel", "payhere_sandbox"],
-        default: "whatsapp",
+        enum: ["bank_transfer", "whatsapp", "pay_at_hotel", "payhere_sandbox"],
+        default: "bank_transfer",
     },
     paymentStatus: {
         type: String,
-        enum: ["Pending_WhatsApp", "Pay_At_Hotel", "Paid", "Refunded"],
-        default: "Pending_WhatsApp",
+        enum: [
+            "Awaiting_Bank_Transfer",
+            "Proof_Submitted",
+            "Paid",
+            "Refunded",
+            "Expired",
+            "Pending_WhatsApp",
+            "Pay_At_Hotel",
+        ],
+        default: "Awaiting_Bank_Transfer",
+    },
+    // 12-hour unpaid hold deadline & guest bank transfer proof
+    paymentExpiresAt: {
+        type: Date,
+        default: null,
+        index: true,
+    },
+    paymentReference: {
+        type: String,
+        default: "",
+        trim: true,
+    },
+    paymentProofImage: {
+        type: String,
+        default: "",
+    },
+    paymentProofSubmittedAt: {
+        type: Date,
+        default: null,
+    },
+    // Admin WhatsApp link (never routed to hotel partner)
+    whatsappTargetNumber: {
+        type: String,
+        default: "",
     },
     whatsappOrderUrl: {
         type: String,
@@ -87,7 +226,74 @@ const bookingSchema = new mongoose_1.default.Schema({
     },
     status: {
         type: String,
+        enum: [
+            "Pending_Payment",
+            "Pending_Confirmation",
+            "Confirmed",
+            "Checked_In",
+            "Ongoing",
+            "Completed",
+            "Canceled",
+            "No_Show",
+            "Expired",
+        ],
+        default: "Pending_Payment",
         required: true,
     },
+    confirmedAt: {
+        type: Date,
+        default: null,
+    },
+    adminConfirmed: {
+        type: Boolean,
+        default: false,
+        index: true,
+    },
+    adminConfirmedAt: {
+        type: Date,
+        default: null,
+    },
+    adminConfirmedBy: {
+        type: String,
+        default: null,
+    },
+    canceledBy: {
+        type: String,
+        enum: ["guest", "hotel", "admin", "system", null],
+        default: null,
+    },
+    cancellationReason: {
+        type: String,
+        default: "",
+    },
+    // Post-payment cancellation & bank refund workflow
+    refundStatus: {
+        type: String,
+        enum: ["None", "Refund_Pending", "Refunded"],
+        default: "None",
+        index: true,
+    },
+    refundAmount: {
+        type: Number,
+        default: 0,
+        min: 0,
+    },
+    refundBankDetails: {
+        type: bankAccountSubSchema,
+        default: null,
+    },
+    refundReference: {
+        type: String,
+        default: "",
+    },
+    refundedAt: {
+        type: Date,
+        default: null,
+    },
 }, { timestamps: true });
+bookingSchema.index({ hotelId: 1, status: 1, arrivalDate: 1, departureDate: 1 });
+bookingSchema.index({ userId: 1, createdAt: -1 });
+bookingSchema.index({ status: 1, departureDate: 1 });
+bookingSchema.index({ status: 1, paymentExpiresAt: 1 });
+bookingSchema.index({ payoutStatus: 1, payoutDueDate: 1 });
 exports.default = mongoose_1.default.model("Booking", bookingSchema);

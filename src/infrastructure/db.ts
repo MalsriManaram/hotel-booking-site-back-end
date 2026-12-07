@@ -14,9 +14,16 @@ const connectDB = async (): Promise<boolean> => {
       throw new Error("MONGODB_URL is not set");
     }
 
-    if (!connectionPromise) {
+    if (
+      !connectionPromise ||
+      mongoose.connection.readyState === 0 ||
+      mongoose.connection.readyState === 3
+    ) {
       connectionPromise = mongoose.connect(MONGODB_URL, {
         serverSelectionTimeoutMS: 5000,
+        connectTimeoutMS: 5000,
+        socketTimeoutMS: 10000,
+        maxPoolSize: 5,
       });
     }
 

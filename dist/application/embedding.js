@@ -38,6 +38,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.createEmbeddings = void 0;
 exports.buildHotelEmbeddingText = buildHotelEmbeddingText;
+exports.invalidateHotelVectorCache = invalidateHotelVectorCache;
 exports.ensureGeminiHotelVectors = ensureGeminiHotelVectors;
 exports.upsertHotelVector = upsertHotelVector;
 exports.removeHotelVector = removeHotelVector;
@@ -59,21 +60,33 @@ function getGeminiVectorCollection() {
 function getLegacyHfVectorCollection() {
     return mongoose_1.default.connection.db?.collection("hotelVectors");
 }
+// In-memory vector cache avoids re-reading MongoDB hotelGeminiVectors on every search
+let cachedHotelVectorMap = null;
+let cachedHotelVectorModel = "";
+function invalidateHotelVectorCache() {
+    cachedHotelVectorMap = null;
+    cachedHotelVectorModel = "";
+}
 async function ensureGeminiHotelVectors(hotels) {
-    const vectorMap = new Map();
     if (!(0, gemini_1.isGeminiConfigured)() || hotels.length === 0)
-        return vectorMap;
+        return new Map();
     const collection = getGeminiVectorCollection();
     if (!collection)
-        return vectorMap;
-    const existingDocs = await collection
-        .find({ model: gemini_1.GEMINI_EMBEDDING_MODEL })
-        .toArray();
-    for (const doc of existingDocs) {
-        if (doc.hotelId && Array.isArray(doc.embedding) && doc.embedding.length > 0) {
-            vectorMap.set(String(doc.hotelId), doc.embedding);
+        return new Map();
+    if (!cachedHotelVectorMap || cachedHotelVectorModel !== gemini_1.GEMINI_EMBEDDING_MODEL) {
+        const existingDocs = await collection
+            .find({ model: gemini_1.GEMINI_EMBEDDING_MODEL })
+            .toArray();
+        const freshMap = new Map();
+        for (const doc of existingDocs) {
+            if (doc.hotelId && Array.isArray(doc.embedding) && doc.embedding.length > 0) {
+                freshMap.set(String(doc.hotelId), doc.embedding);
+            }
         }
+        cachedHotelVectorMap = freshMap;
+        cachedHotelVectorModel = gemini_1.GEMINI_EMBEDDING_MODEL;
     }
+    const vectorMap = cachedHotelVectorMap;
     const missingHotels = hotels.filter((h) => !vectorMap.has(String(h._id)));
     if (missingHotels.length > 0) {
         const texts = missingHotels.map((h) => buildHotelEmbeddingText(h));
@@ -122,6 +135,9 @@ async function upsertHotelVector(hotelDoc) {
                 updatedAt: new Date(),
             },
         }, { upsert: true });
+        if (cachedHotelVectorMap && cachedHotelVectorModel === gemini_1.GEMINI_EMBEDDING_MODEL) {
+            cachedHotelVectorMap.set(String(hotelDoc._id), vec);
+        }
         return true;
     }
     if (!process.env.HUGGINGFACE_API_KEY)
@@ -158,6 +174,7 @@ async function removeHotelVector(hotelId) {
     if (geminiCol) {
         await geminiCol.deleteMany({ hotelId: String(hotelId) });
     }
+    cachedHotelVectorMap?.delete(String(hotelId));
     const hfCol = getLegacyHfVectorCollection();
     if (hfCol) {
         const filters = [{ "metadata._id": hotelId }];
@@ -193,6 +210,7 @@ const createEmbeddings = async (req, res, next) => {
             if (docsToInsert.length > 0) {
                 await collection.insertMany(docsToInsert);
             }
+            invalidateHotelVectorCache();
             res.status(200).json({
                 message: `Indexed ${docsToInsert.length} hotels with Google Gemini Free Tier (${gemini_1.GEMINI_EMBEDDING_MODEL}).`,
                 indexedCount: docsToInsert.length,

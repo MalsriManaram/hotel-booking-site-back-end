@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.deleteReview = exports.upsertReview = exports.getReviewsByHotel = void 0;
+exports.replyToReview = exports.getPartnerReviews = exports.deleteReview = exports.upsertReview = exports.getReviewsByHotel = void 0;
 const zod_1 = require("zod");
 const Review_1 = __importDefault(require("../infrastructure/schemas/Review"));
 const Hotel_1 = __importDefault(require("../infrastructure/schemas/Hotel"));
@@ -14,6 +14,7 @@ const forbidden_error_1 = __importDefault(require("../domain/errors/forbidden-er
 const authorization_middleware_1 = require("../api/middlewares/authorization-middleware");
 const embedding_1 = require("./embedding");
 const gemini_1 = require("./gemini");
+const logger_1 = __importDefault(require("../infrastructure/logger"));
 const CreateReviewDTO = zod_1.z.object({
     hotelId: zod_1.z.string().min(1),
     rating: zod_1.z.coerce.number().min(1).max(5),
@@ -85,31 +86,54 @@ const getReviewsByHotel = async (req, res, next) => {
         const { hotelId } = req.params;
         const [reviews, hotel] = await Promise.all([
             Review_1.default.find({ hotelId }).sort({ createdAt: -1 }),
-            Hotel_1.default.findById(hotelId, { name: 1 }),
+            Hotel_1.default.findById(hotelId, {
+                name: 1,
+                aiReviewSummary: 1,
+                aiReviewSummaryKey: 1,
+            }),
         ]);
         const summary = buildLocalReviewHighlights(reviews);
-        // Upgrade summary with Gemini 3.8 Flash Free Tier (cached per review state)
-        if (reviews.length > 0 && (0, gemini_1.isGeminiConfigured)()) {
-            try {
-                const latestStamp = reviews[0]?.updatedAt
-                    ? new Date(reviews[0].updatedAt).getTime()
-                    : reviews.length;
-                const cacheKey = `${hotelId}:${reviews.length}:${latestStamp}`;
-                const reviewsText = reviews
-                    .slice(0, 12)
-                    .map((r) => `[${r.rating}/5, ${r.tripType}] ${r.title ? r.title + ": " : ""}${r.comment}`)
-                    .join("\n");
-                const geminiSummary = await (0, gemini_1.summarizeReviewsWithGemini)({
-                    cacheKey,
-                    hotelName: hotel?.name || "StayLux Hotel",
-                    reviewsText,
-                });
-                if (geminiSummary) {
-                    summary.aiSummary = geminiSummary;
-                }
+        // Token-efficient Gemini summary: respect global AI mode & persist in MongoDB
+        const aiConfig = await (0, gemini_1.resolveEffectiveAiConfig)();
+        const minReviewsForAi = aiConfig.effectiveMode === "full" ? 1 : 3;
+        if (aiConfig.effectiveMode !== "off" &&
+            reviews.length >= minReviewsForAi &&
+            (0, gemini_1.isGeminiConfigured)()) {
+            const latestStamp = reviews[0]?.updatedAt
+                ? new Date(reviews[0].updatedAt).getTime()
+                : reviews.length;
+            const cacheKey = `${hotelId}:${reviews.length}:${latestStamp}`;
+            if (hotel?.aiReviewSummary && hotel?.aiReviewSummaryKey === cacheKey) {
+                // Serve persisted MongoDB summary (0 tokens even across server restarts!)
+                summary.aiSummary = hotel.aiReviewSummary;
             }
-            catch (err) {
-                console.warn("Gemini review summary fallback:", err?.message ?? err);
+            else {
+                try {
+                    const reviewsText = reviews
+                        .slice(0, 8)
+                        .map((r) => {
+                        const snippet = String(r.comment || "").slice(0, 180);
+                        return `[${r.rating}/5, ${r.tripType}] ${r.title ? `${String(r.title).slice(0, 60)}: ` : ""}${snippet}`;
+                    })
+                        .join("\n");
+                    const geminiSummary = await (0, gemini_1.summarizeReviewsWithGemini)({
+                        cacheKey,
+                        hotelName: hotel?.name || "StayLux Hotel",
+                        reviewsText,
+                    });
+                    if (geminiSummary) {
+                        summary.aiSummary = geminiSummary;
+                        Hotel_1.default.updateOne({ _id: hotelId }, {
+                            $set: {
+                                aiReviewSummary: geminiSummary,
+                                aiReviewSummaryKey: cacheKey,
+                            },
+                        }).catch(() => { });
+                    }
+                }
+                catch (err) {
+                    logger_1.default.warn("Gemini review summary fallback:", err?.message ?? err);
+                }
             }
         }
         res.status(200).json({ reviews, summary });
@@ -204,7 +228,32 @@ const deleteReview = async (req, res, next) => {
         if (review.userId !== requesterId && !adminAllowed) {
             throw new forbidden_error_1.default("You can only delete your own review");
         }
+        const deletedHotelId = review.hotelId;
+        const deletedRating = Number(review.rating) || 0;
         await Review_1.default.findByIdAndDelete(id);
+        const hotel = await Hotel_1.default.findById(deletedHotelId);
+        if (hotel) {
+            const remainingReviews = await Review_1.default.find({ hotelId: deletedHotelId });
+            if (remainingReviews.length > 0 && (hotel.reviews || 0) <= remainingReviews.length + 1) {
+                const sum = remainingReviews.reduce((acc, r) => acc + (Number(r.rating) || 0), 0);
+                hotel.reviews = remainingReviews.length;
+                hotel.rating = Number((sum / remainingReviews.length).toFixed(1));
+            }
+            else {
+                const prevCount = Math.max(0, (hotel.reviews || 0) - 1);
+                if (prevCount === 0) {
+                    hotel.reviews = 0;
+                    hotel.rating = 0;
+                }
+                else {
+                    const prevSum = (hotel.rating || 0) * (prevCount + 1);
+                    const nextAvg = (prevSum - deletedRating) / prevCount;
+                    hotel.reviews = prevCount;
+                    hotel.rating = Number(Math.min(5, Math.max(1, nextAvg)).toFixed(1));
+                }
+            }
+            await hotel.save();
+        }
         res.status(200).json({ message: "Review deleted" });
     }
     catch (error) {
@@ -212,3 +261,58 @@ const deleteReview = async (req, res, next) => {
     }
 };
 exports.deleteReview = deleteReview;
+const getPartnerReviews = async (req, res, next) => {
+    try {
+        const userId = req?.auth?.userId;
+        const myHotels = await Hotel_1.default.find({ ownerId: userId }, { _id: 1 });
+        const hotelIds = myHotels.map((h) => h._id);
+        if (hotelIds.length === 0) {
+            res.status(200).json({ reviews: [] });
+            return;
+        }
+        const reviews = await Review_1.default.find({ hotelId: { $in: hotelIds } })
+            .populate({ path: "hotelId", model: "Hotel", select: "name location" })
+            .sort({ createdAt: -1 });
+        res.status(200).json({ reviews });
+    }
+    catch (error) {
+        next(error);
+    }
+};
+exports.getPartnerReviews = getPartnerReviews;
+const replyToReview = async (req, res, next) => {
+    try {
+        const { id } = req.params;
+        const userId = req?.auth?.userId;
+        const adminAllowed = await (0, authorization_middleware_1.checkIsAdminRequest)(req);
+        const text = String(req.body?.text || "").trim();
+        if (text.length < 2) {
+            throw new validation_error_1.default("Reply text must be at least 2 characters");
+        }
+        if (text.length > 1000) {
+            throw new validation_error_1.default("Reply text must be 1000 characters or fewer");
+        }
+        const review = await Review_1.default.findById(id).populate({
+            path: "hotelId",
+            model: "Hotel",
+            select: "ownerId name",
+        });
+        if (!review) {
+            throw new not_found_error_1.default("Review not found");
+        }
+        if (!adminAllowed && review.hotelId?.ownerId !== userId) {
+            throw new forbidden_error_1.default("You can only reply to guest reviews for your own hotels");
+        }
+        review.hotelReply = {
+            text,
+            repliedAt: new Date(),
+            repliedBy: userId,
+        };
+        await review.save();
+        res.status(200).json({ message: "Reply posted", review });
+    }
+    catch (error) {
+        next(error);
+    }
+};
+exports.replyToReview = replyToReview;

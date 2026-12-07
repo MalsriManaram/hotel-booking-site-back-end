@@ -37,9 +37,11 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.toggleWishlist = exports.getUserWishlist = void 0;
+const mongoose_1 = __importDefault(require("mongoose"));
 const Wishlist_1 = __importDefault(require("../infrastructure/schemas/Wishlist"));
 const Hotel_1 = __importStar(require("../infrastructure/schemas/Hotel"));
 const not_found_error_1 = __importDefault(require("../domain/errors/not-found-error"));
+const validation_error_1 = __importDefault(require("../domain/errors/validation-error"));
 const getUserWishlist = async (req, res, next) => {
     try {
         const userId = req?.auth?.userId;
@@ -61,6 +63,9 @@ const toggleWishlist = async (req, res, next) => {
     try {
         const userId = req?.auth?.userId;
         const { hotelId } = req.body;
+        if (!hotelId || !mongoose_1.default.Types.ObjectId.isValid(String(hotelId))) {
+            throw new validation_error_1.default("Valid hotelId is required");
+        }
         const hotelExists = await Hotel_1.default.exists({ _id: hotelId });
         if (!hotelExists) {
             throw new not_found_error_1.default("Hotel not found");

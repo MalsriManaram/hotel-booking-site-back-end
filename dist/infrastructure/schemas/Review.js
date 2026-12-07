@@ -49,6 +49,11 @@ const reviewSchema = new mongoose_1.default.Schema({
         type: Boolean,
         default: false,
     },
+    hotelReply: {
+        text: { type: String, default: "", trim: true },
+        repliedAt: { type: Date, default: null },
+        repliedBy: { type: String, default: null },
+    },
 }, { timestamps: true });
 reviewSchema.index({ hotelId: 1, userId: 1 }, { unique: true });
 exports.default = mongoose_1.default.model("Review", reviewSchema);

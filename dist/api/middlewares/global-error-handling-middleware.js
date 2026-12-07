@@ -1,28 +1,40 @@
 "use strict";
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
 Object.defineProperty(exports, "__esModule", { value: true });
-const GlobalErrorHandlingMiddleware = (error, req, res, next) => {
-    console.log(error);
-    //if it is NotFound Error
-    if (error.name === "NotFoundError") {
+const logger_1 = __importDefault(require("../../infrastructure/logger"));
+const GlobalErrorHandlingMiddleware = (error, _req, res, _next) => {
+    logger_1.default.error("Unhandled API error:", error);
+    if (error?.name === "NotFoundError") {
         res.status(404).json({ message: error.message });
         return;
     }
-    //if it is validation error
-    if (error.name === "ValidationError") {
+    if (error?.name === "ValidationError") {
         res.status(400).json({ message: error.message });
         return;
     }
-    //if it is Unauthorized error
-    if (error.name === "UnauthorizedError") {
+    if (error?.name === "CastError") {
+        res.status(400).json({ message: "Invalid identifier format" });
+        return;
+    }
+    if (error?.code === 11000) {
+        res.status(409).json({ message: "Resource already exists" });
+        return;
+    }
+    if (error?.name === "UnauthorizedError") {
         res.status(401).json({ message: error.message });
         return;
     }
-    //if it is Forbidden error
-    if (error.name === "ForbiddenError") {
-        res.status(403).json({ message: error.message });
+    if (error?.name === "ForbiddenError" ||
+        error?.message === "Origin not allowed by CORS") {
+        res.status(403).json({ message: error.message || "Forbidden" });
         return;
     }
-    //if any other error
+    if (error?.status === 413 || error?.type === "entity.too.large") {
+        res.status(413).json({ message: "Request payload too large" });
+        return;
+    }
     res.status(500).json({ message: "Internal server error" });
 };
 exports.default = GlobalErrorHandlingMiddleware;

@@ -1,0 +1,308 @@
+"use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.getPartnerDashboardStats = exports.togglePartnerHotelListing = exports.deletePartnerHotel = exports.updatePartnerHotel = exports.createPartnerHotel = exports.getPartnerHotels = void 0;
+const Hotel_1 = __importStar(require("../infrastructure/schemas/Hotel"));
+const Booking_1 = __importDefault(require("../infrastructure/schemas/Booking"));
+const not_found_error_1 = __importDefault(require("../domain/errors/not-found-error"));
+const validation_error_1 = __importDefault(require("../domain/errors/validation-error"));
+const forbidden_error_1 = __importDefault(require("../domain/errors/forbidden-error"));
+const hotel_1 = require("../domain/dtos/hotel");
+const embedding_1 = require("./embedding");
+const booking_helpers_1 = require("./booking-helpers");
+const logger_1 = __importDefault(require("../infrastructure/logger"));
+const getPartnerHotels = async (req, res, next) => {
+    try {
+        const userId = req?.auth?.userId;
+        const hotels = await Hotel_1.default.find({ ownerId: userId }).sort({ createdAt: -1 });
+        res
+            .status(200)
+            .json(hotels.map((h) => (0, Hotel_1.normalizeHotelDoc)(h, { includePrivateContact: true })));
+    }
+    catch (error) {
+        next(error);
+    }
+};
+exports.getPartnerHotels = getPartnerHotels;
+const createPartnerHotel = async (req, res, next) => {
+    try {
+        const userId = req?.auth?.userId;
+        const parsed = hotel_1.CreateHotelDTO.safeParse(req.body);
+        if (!parsed.success) {
+            throw new validation_error_1.default(parsed.error.errors.map((e) => `${e.path.join(".")}: ${e.message}`).join(", "));
+        }
+        const data = parsed.data;
+        const roomTypes = (0, Hotel_1.normalizeRoomTypes)(data.roomTypes && data.roomTypes.length > 0
+            ? data.roomTypes
+            : (0, Hotel_1.buildDefaultRoomTypes)(data.price || 100), data.price || 100);
+        const derivedBasePrice = roomTypes.length > 0
+            ? Math.min(...roomTypes.map((r) => Number(r.price) || 0).filter((p) => p > 0))
+            : Number(data.price) || 100;
+        const images = data.images && data.images.length > 0
+            ? Array.from(new Set([data.image, ...data.images]))
+            : [data.image];
+        const tags = Array.isArray(data.tags)
+            ? data.tags.map((t) => t.trim()).filter(Boolean)
+            : [];
+        const created = await Hotel_1.default.create({
+            name: data.name,
+            location: data.location,
+            image: data.image,
+            images,
+            price: derivedBasePrice,
+            description: data.description,
+            amenities: Array.isArray(data.amenities) ? data.amenities : [],
+            roomTypes,
+            policies: data.policies,
+            coordinates: data.coordinates ?? undefined,
+            tags,
+            ownerId: userId,
+            whatsappNumber: (data.whatsappNumber || "").replace(/[^0-9+]/g, ""),
+            contactEmail: data.contactEmail || "",
+            contactPhone: data.contactPhone || "",
+            payoutBankDetails: data.payoutBankDetails,
+            approvalStatus: "pending",
+            isListed: true,
+            commissionRate: null,
+        });
+        res
+            .status(201)
+            .json((0, Hotel_1.normalizeHotelDoc)(created, { includePrivateContact: true }));
+    }
+    catch (error) {
+        next(error);
+    }
+};
+exports.createPartnerHotel = createPartnerHotel;
+const updatePartnerHotel = async (req, res, next) => {
+    try {
+        const hotelId = req.params.id;
+        const userId = req?.auth?.userId;
+        const existing = await Hotel_1.default.findById(hotelId);
+        if (!existing) {
+            throw new not_found_error_1.default("Hotel not found");
+        }
+        if (existing.ownerId !== userId) {
+            throw new forbidden_error_1.default("You can only manage your own hotel properties");
+        }
+        const parsed = hotel_1.UpdateHotelDTO.safeParse(req.body);
+        if (!parsed.success) {
+            throw new validation_error_1.default(parsed.error.errors.map((e) => `${e.path.join(".")}: ${e.message}`).join(", "));
+        }
+        const updatePayload = { ...parsed.data };
+        delete updatePayload.commissionRate;
+        delete updatePayload.approvalStatus;
+        delete updatePayload.ownerId;
+        if (updatePayload.roomTypes && updatePayload.roomTypes.length > 0) {
+            updatePayload.roomTypes = (0, Hotel_1.normalizeRoomTypes)(updatePayload.roomTypes, existing.price || 100);
+            const minRoomPrice = Math.min(...updatePayload.roomTypes
+                .map((r) => Number(r.price) || 0)
+                .filter((p) => p > 0));
+            if (minRoomPrice > 0) {
+                updatePayload.price = minRoomPrice;
+            }
+        }
+        if (updatePayload.image && updatePayload.images) {
+            updatePayload.images = Array.from(new Set([updatePayload.image, ...updatePayload.images]));
+        }
+        if (typeof updatePayload.whatsappNumber === "string") {
+            updatePayload.whatsappNumber = updatePayload.whatsappNumber.replace(/[^0-9+]/g, "");
+        }
+        if (existing.approvalStatus === "rejected") {
+            updatePayload.approvalStatus = "pending";
+            updatePayload.rejectionReason = "";
+        }
+        const updated = await Hotel_1.default.findByIdAndUpdate(hotelId, updatePayload, {
+            new: true,
+        });
+        if (updated && updated.approvalStatus === "approved") {
+            (0, embedding_1.upsertHotelVector)(updated).catch((err) => logger_1.default.warn("Vector sync warning on updatePartnerHotel:", err?.message ?? err));
+        }
+        res
+            .status(200)
+            .json((0, Hotel_1.normalizeHotelDoc)(updated, { includePrivateContact: true }));
+    }
+    catch (error) {
+        next(error);
+    }
+};
+exports.updatePartnerHotel = updatePartnerHotel;
+const deletePartnerHotel = async (req, res, next) => {
+    try {
+        const hotelId = req.params.id;
+        const userId = req?.auth?.userId;
+        const existing = await Hotel_1.default.findById(hotelId);
+        if (!existing) {
+            throw new not_found_error_1.default("Hotel not found");
+        }
+        if (existing.ownerId !== userId) {
+            throw new forbidden_error_1.default("You can only delete your own hotel properties");
+        }
+        await Hotel_1.default.findByIdAndDelete(hotelId);
+        (0, embedding_1.removeHotelVector)(hotelId).catch((err) => logger_1.default.warn("Vector cleanup warning on deletePartnerHotel:", err?.message ?? err));
+        res.status(200).json({ message: "Hotel deleted successfully" });
+    }
+    catch (error) {
+        next(error);
+    }
+};
+exports.deletePartnerHotel = deletePartnerHotel;
+const togglePartnerHotelListing = async (req, res, next) => {
+    try {
+        const hotelId = req.params.id;
+        const userId = req?.auth?.userId;
+        const existing = await Hotel_1.default.findById(hotelId);
+        if (!existing) {
+            throw new not_found_error_1.default("Hotel not found");
+        }
+        if (existing.ownerId !== userId) {
+            throw new forbidden_error_1.default("You can only manage your own hotel properties");
+        }
+        existing.isListed =
+            typeof req.body?.isListed === "boolean"
+                ? req.body.isListed
+                : !existing.isListed;
+        await existing.save();
+        res
+            .status(200)
+            .json((0, Hotel_1.normalizeHotelDoc)(existing, { includePrivateContact: true }));
+    }
+    catch (error) {
+        next(error);
+    }
+};
+exports.togglePartnerHotelListing = togglePartnerHotelListing;
+const getPartnerDashboardStats = async (req, res, next) => {
+    try {
+        const userId = req?.auth?.userId;
+        const myHotels = await Hotel_1.default.find({ ownerId: userId });
+        const hotelIds = myHotels.map((h) => h._id);
+        const bookings = hotelIds.length > 0
+            ? await Booking_1.default.find({ hotelId: { $in: hotelIds } })
+            : [];
+        if (bookings.length > 0) {
+            await (0, booking_helpers_1.syncBookingLifecycleStatuses)(bookings);
+        }
+        const now = new Date();
+        let grossRevenue = 0;
+        let netEarnings = 0;
+        let totalCommissionDeducted = 0;
+        let payoutEscrow = 0;
+        let payoutPayable = 0;
+        let payoutOverdue = 0;
+        let payoutPaid = 0;
+        let pendingConfirmCount = 0;
+        let activeBookingsCount = 0;
+        let completedCount = 0;
+        let canceledCount = 0;
+        for (const b of bookings) {
+            const amount = Number(b.finalAmount ?? b.payment) || 0;
+            const commAmount = Number(b.commissionAmount) || 0;
+            const net = typeof b.hotelNetAmount === "number" && b.hotelNetAmount >= 0
+                ? Number(b.hotelNetAmount)
+                : Math.max(0, amount - commAmount);
+            if (b.status === "Canceled" ||
+                b.status === "No_Show" ||
+                b.status === "Expired") {
+                canceledCount += 1;
+                continue;
+            }
+            const isAwaitingVerification = b.status === "Pending_Payment" ||
+                b.status === "Pending_Confirmation" ||
+                b.paymentStatus === "Awaiting_Bank_Transfer" ||
+                b.paymentStatus === "Proof_Submitted" ||
+                b.paymentStatus === "Pending_WhatsApp";
+            if (isAwaitingVerification) {
+                pendingConfirmCount += 1;
+                activeBookingsCount += 1;
+                continue;
+            }
+            grossRevenue += amount;
+            netEarnings += net;
+            totalCommissionDeducted += commAmount;
+            const pStatus = b.payoutStatus || "Escrow_Held";
+            if (pStatus === "Paid_To_Hotel") {
+                payoutPaid += net;
+            }
+            else if (pStatus === "Overdue") {
+                payoutOverdue += net;
+                payoutPayable += net;
+            }
+            else if (pStatus === "Payable") {
+                payoutPayable += net;
+            }
+            else if (pStatus === "Escrow_Held") {
+                payoutEscrow += net;
+            }
+            if (b.status === "Completed" ||
+                (b.departureDate && new Date(b.departureDate) < now)) {
+                completedCount += 1;
+            }
+            else {
+                activeBookingsCount += 1;
+            }
+        }
+        const totalRooms = myHotels.reduce((sum, h) => sum +
+            (h.roomTypes || []).reduce((rSum, rt) => rSum + (Number(rt.totalRooms) || 0), 0), 0);
+        const round2 = (n) => Math.round(n * 100) / 100;
+        res.status(200).json({
+            hotelsCount: myHotels.length,
+            approvedHotelsCount: myHotels.filter((h) => h.approvalStatus === "approved").length,
+            pendingHotelsCount: myHotels.filter((h) => h.approvalStatus === "pending").length,
+            totalRooms,
+            totalBookings: bookings.length,
+            grossRevenue: round2(grossRevenue),
+            netEarnings: round2(netEarnings),
+            commissionDeducted: round2(totalCommissionDeducted),
+            commissionDue: round2(payoutPayable),
+            commissionPaid: round2(payoutPaid),
+            payoutEscrow: round2(payoutEscrow),
+            payoutPayable: round2(payoutPayable),
+            payoutOverdue: round2(payoutOverdue),
+            payoutPaid: round2(payoutPaid),
+            pendingConfirmCount,
+            activeBookingsCount,
+            completedCount,
+            canceledCount,
+        });
+    }
+    catch (error) {
+        next(error);
+    }
+};
+exports.getPartnerDashboardStats = getPartnerDashboardStats;

@@ -10,6 +10,7 @@ const Contact_1 = __importDefault(require("../infrastructure/schemas/Contact"));
 const nodemailer_1 = __importDefault(require("nodemailer"));
 const contact_1 = require("../domain/dtos/contact");
 const not_found_error_1 = __importDefault(require("../domain/errors/not-found-error"));
+const logger_1 = __importDefault(require("../infrastructure/logger"));
 function escapeHtml(str) {
     return String(str)
         .replace(/&/g, "&amp;")
@@ -126,7 +127,7 @@ const createContact = async (req, res, next) => {
                 emailSent = true;
             }
             catch (mailErr) {
-                console.warn("Contact notification email failed:", mailErr?.message ?? mailErr);
+                logger_1.default.warn("Contact notification email failed:", mailErr?.message ?? mailErr);
             }
         }
         res.status(201).json({
@@ -137,7 +138,7 @@ const createContact = async (req, res, next) => {
         });
     }
     catch (err) {
-        console.error("createContact error:", err?.message ?? err);
+        logger_1.default.error("createContact error:", err?.message ?? err);
         next(err);
     }
 };

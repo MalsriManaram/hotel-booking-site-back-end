@@ -39,19 +39,34 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.conciergeChat = exports.retrieve = void 0;
 const Hotel_1 = __importStar(require("../infrastructure/schemas/Hotel"));
 const Booking_1 = __importDefault(require("../infrastructure/schemas/Booking"));
+const RoomBlock_1 = __importDefault(require("../infrastructure/schemas/RoomBlock"));
+const availability_1 = require("./availability");
 const mongoose_1 = __importDefault(require("mongoose"));
 const hf_1 = require("@langchain/community/embeddings/hf");
 const mongodb_1 = require("@langchain/mongodb");
 const nlp_search_1 = require("./nlp-search");
 const embedding_1 = require("./embedding");
 const gemini_1 = require("./gemini");
-const offer_1 = require("./offer");
-const Destination_1 = __importDefault(require("../infrastructure/schemas/Destination"));
-const destination_1 = require("./destination");
+const seed_hotels_1 = require("../infrastructure/seed-hotels");
+const logger_1 = __importDefault(require("../infrastructure/logger"));
+const STRUCTURED_FILLER_RE = /\b(?:hotel|hotels|stay|stays|room|rooms|in|at|near|under|below|over|above|max|min|with|and|or|a|an|the|for|rated|rating|stars?|usd|dollars?|night|per|free|wifi|wi-fi|pool|spa|restaurant|shuttle|parking|beach|gym|ac|coffee)\b|\$?\d+(?:\.\d+)?\+?/gi;
+function hasMeaningfulSemanticVibe(rawText, extractedLocation) {
+    let cleaned = String(rawText || "").toLowerCase();
+    if (extractedLocation) {
+        for (const part of extractedLocation.toLowerCase().split(/[,\s]+/)) {
+            if (part.length >= 3) {
+                cleaned = cleaned.replace(new RegExp(`\\b${part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "gi"), " ");
+            }
+        }
+    }
+    cleaned = cleaned.replace(STRUCTURED_FILLER_RE, " ").replace(/[^a-z\s]/g, " ").replace(/\s+/g, " ").trim();
+    return cleaned.length >= 4;
+}
 const retrieve = async (req, res, next) => {
     try {
         const { query: rawNaturalQuery, description, rating, location, price, minPrice, amenities, checkIn, checkOut, sortBy, } = req.query;
-        const allHotelDocs = await Hotel_1.default.find({});
+        await (0, seed_hotels_1.ensureExistingHotelsPartnerReady)();
+        const allHotelDocs = await Hotel_1.default.find(Hotel_1.PUBLIC_HOTEL_FILTER);
         const allHotels = allHotelDocs.map(Hotel_1.normalizeHotelDoc);
         const combinedText = [
             rawNaturalQuery,
@@ -81,26 +96,91 @@ const retrieve = async (req, res, next) => {
                 : []),
             ...parsed.amenities,
         ];
-        // Optional date-range availability filtering
+        // Optional date-range availability filtering (accurate per-night, per-room-category + manual blocks)
         const unavailableHotelIds = new Set();
         if (checkIn && checkOut) {
-            const start = new Date(String(checkIn));
-            const end = new Date(String(checkOut));
+            const start = (0, availability_1.startOfDay)(String(checkIn));
+            const end = (0, availability_1.startOfDay)(String(checkOut));
             if (!isNaN(start.getTime()) && !isNaN(end.getTime()) && end > start) {
-                const overlapping = await Booking_1.default.find({
-                    status: { $ne: "Canceled" },
-                    arrivalDate: { $lt: end },
-                    departureDate: { $gt: start },
-                });
-                const countsByHotel = {};
+                const [overlapping, blocks] = await Promise.all([
+                    Booking_1.default.find({
+                        status: { $nin: availability_1.INACTIVE_BOOKING_STATUSES },
+                        arrivalDate: { $lt: end },
+                        departureDate: { $gt: start },
+                    }),
+                    RoomBlock_1.default.find({
+                        startDate: { $lte: end },
+                        endDate: { $gte: start },
+                    }),
+                ]);
+                const bookingsByHotel = new Map();
                 for (const b of overlapping) {
                     const hid = String(b.hotelId);
-                    countsByHotel[hid] = (countsByHotel[hid] || 0) + 1;
+                    const list = bookingsByHotel.get(hid) || [];
+                    list.push(b);
+                    bookingsByHotel.set(hid, list);
+                }
+                const blocksByHotel = new Map();
+                for (const blk of blocks) {
+                    const hid = String(blk.hotelId);
+                    const list = blocksByHotel.get(hid) || [];
+                    list.push(blk);
+                    blocksByHotel.set(hid, list);
                 }
                 for (const h of allHotels) {
-                    const totalHotelRooms = (h.roomTypes || []).reduce((sum, rt) => sum + (rt.totalRooms || 0), 0);
-                    if ((countsByHotel[String(h._id)] || 0) >= Math.max(1, totalHotelRooms)) {
-                        unavailableHotelIds.add(String(h._id));
+                    const hid = String(h._id);
+                    const rts = (h.roomTypes || []).filter((rt) => rt.isActive !== false);
+                    if (rts.length === 0) {
+                        unavailableHotelIds.add(hid);
+                        continue;
+                    }
+                    const hBookings = bookingsByHotel.get(hid) || [];
+                    const hBlocks = blocksByHotel.get(hid) || [];
+                    let hasAnyAvailableCategory = false;
+                    for (const rt of rts) {
+                        const key = rt.roomKey || rt.type;
+                        const total = Math.max(0, Number(rt.totalRooms) || 0);
+                        if (total <= 0)
+                            continue;
+                        let categoryFreeAllNights = true;
+                        const cursor = new Date(start);
+                        while (cursor < end) {
+                            const dk = (0, availability_1.toDateKey)(cursor);
+                            const dayTs = cursor.getTime();
+                            let used = 0;
+                            for (const b of hBookings) {
+                                const matched = (0, availability_1.findMatchingRoomType)(rts, b.roomKey || b.roomType);
+                                if (!matched || (matched.roomKey || matched.type) !== key)
+                                    continue;
+                                const bs = (0, availability_1.startOfDay)(b.arrivalDate).getTime();
+                                const be = (0, availability_1.startOfDay)(b.departureDate).getTime();
+                                if (dayTs >= bs && dayTs < be) {
+                                    used += Math.max(1, Number(b.roomsCount) || 1);
+                                }
+                            }
+                            for (const blk of hBlocks) {
+                                if ((blk.roomKey || "").toLowerCase() !== key.toLowerCase())
+                                    continue;
+                                const bs = (0, availability_1.startOfDay)(blk.startDate).getTime();
+                                const be = (0, availability_1.startOfDay)(blk.endDate).getTime();
+                                if (dayTs >= bs && dayTs <= be) {
+                                    used += Math.max(1, Number(blk.blockedRooms) || 1);
+                                }
+                            }
+                            if (used >= total) {
+                                categoryFreeAllNights = false;
+                                break;
+                            }
+                            cursor.setDate(cursor.getDate() + 1);
+                            void dk;
+                        }
+                        if (categoryFreeAllNights) {
+                            hasAnyAvailableCategory = true;
+                            break;
+                        }
+                    }
+                    if (!hasAnyAvailableCategory) {
+                        unavailableHotelIds.add(hid);
                     }
                 }
             }
@@ -113,15 +193,24 @@ const retrieve = async (req, res, next) => {
             res.status(200).json(sortHotelResults(baseResults, String(sortBy || "")));
             return;
         }
-        // Only run neural vector search when the guest typed free text.
-        // Pure filter changes (price, rating, location) skip the embedding call.
+        // Only run neural vector search when genuine semantic "vibe" words remain
+        // (pure structured queries like "Paris under $250" use 0 AI tokens!).
         const semanticText = [rawNaturalQuery, description]
             .filter(Boolean)
             .join(" ")
             .trim();
-        // Priority 1: Google Gemini API Free Tier Neural Vector Search (gemini-embedding-001)
+        const aiConfig = await (0, gemini_1.resolveEffectiveAiConfig)();
+        const hasVibe = hasMeaningfulSemanticVibe(semanticText, parsed.extractedLocation);
+        const shouldCallEmbeddings = aiConfig.effectiveMode !== "off" &&
+            semanticText.length > 0 &&
+            (aiConfig.effectiveMode === "full" ||
+                (aiConfig.effectiveMode === "auto" && hasVibe) ||
+                (aiConfig.effectiveMode === "minimal" &&
+                    hasVibe &&
+                    semanticText.length >= 18));
+        // Priority 1: Google Gemini API Free Tier Neural Vector Search (cached)
         const vectorScores = new Map();
-        if ((0, gemini_1.isGeminiConfigured)() && semanticText.length > 0) {
+        if ((0, gemini_1.isGeminiConfigured)() && shouldCallEmbeddings) {
             try {
                 const [queryVec, hotelVecMap] = await Promise.all([
                     (0, gemini_1.embedTextWithGemini)(combinedText, "RETRIEVAL_QUERY"),
@@ -138,7 +227,7 @@ const retrieve = async (req, res, next) => {
                 }
             }
             catch (geminiErr) {
-                console.warn("Gemini embedding search fallback triggered:", geminiErr?.message ?? geminiErr);
+                logger_1.default.warn("Gemini embedding search fallback triggered:", geminiErr?.message ?? geminiErr);
             }
         }
         else if (process.env.HUGGINGFACE_API_KEY && semanticText.length > 0) {
@@ -160,7 +249,7 @@ const retrieve = async (req, res, next) => {
                 }
             }
             catch (vecErr) {
-                console.warn("HF vector search unavailable, using local hybrid fallback:", vecErr?.message ?? vecErr);
+                logger_1.default.warn("HF vector search unavailable, using local hybrid fallback:", vecErr?.message ?? vecErr);
             }
         }
         const scoredResults = allHotels
@@ -226,199 +315,5 @@ function sortHotelResults(items, sortBy) {
             return copy.sort((a, b) => b.confidence - a.confidence);
     }
 }
-const CITY_ITINERARIES = {
-    paris: [
-        "Day 1: Morning stroll in Montmartre & Sacré-Cœur, afternoon Louvre Museum tour, sunset Seine River cruise.",
-        "Day 2: Eiffel Tower summit visit, lunch in Le Marais, luxury shopping along Champs-Élysées.",
-        "Day 3: Café breakfast in Saint-Germain, Musée d'Orsay, farewell gourmet French dinner.",
-    ],
-    sydney: [
-        "Day 1: Sydney Opera House architectural tour, Circular Quay waterfront lunch, The Rocks evening walk.",
-        "Day 2: Bondi to Coogee coastal cliff walk, beachside seafood dining, Darling Harbour sunset.",
-        "Day 3: Ferry to Manly Beach, Royal Botanic Garden stroll, rooftop cocktails overlooking the Harbour Bridge.",
-    ],
-    tokyo: [
-        "Day 1: Senso-ji Temple in Asakusa, Meiji Shrine & Harajuku, evening neon walk at Shibuya Crossing.",
-        "Day 2: Tsukiji Outer Market sushi breakfast, Imperial Palace East Gardens, Tokyo Tower skyline views.",
-        "Day 3: Ginza boutique shopping, teamLab digital art experience, izakaya tasting in Shinjuku.",
-    ],
-    kyoto: [
-        "Day 1: Sunrise at Fushimi Inari Taisha torii gates, traditional matcha ceremony in Gion.",
-        "Day 2: Arashiyama Bamboo Grove, Tenryu-ji Zen garden, Kinkaku-ji Golden Pavilion.",
-        "Day 3: Philosopher's Path canal walk, Nishiki Market tasting, tranquil ryokan-style dinner.",
-    ],
-    rome: [
-        "Day 1: Colosseum & Roman Forum early-access tour, sunset gelato at Piazza Navona & Pantheon.",
-        "Day 2: Vatican Museums, Sistine Chapel & St. Peter's Basilica, evening trattoria in Trastevere.",
-        "Day 3: Trevi Fountain morning toss, Spanish Steps & Via Condotti boutiques, Villa Borghese gardens.",
-    ],
-    milan: [
-        "Day 1: Milan Cathedral (Duomo) rooftop terraces, Galleria Vittorio Emanuele II luxury arcade.",
-        "Day 2: Da Vinci's Last Supper at Santa Maria delle Grazie, Brera Design District & Pinacoteca.",
-        "Day 3: Quadrilatero della Moda fashion walk, sunset aperitivo along the Navigli canals.",
-    ],
-};
-function selectRelevantHotelsForMessage(userMessage, hotels) {
-    const lower = userMessage.toLowerCase();
-    if (/^(hi|hello|hey|thanks|thank you)\b/i.test(lower) && lower.length < 20) {
-        return [];
-    }
-    if (/whatsapp|payment|cancel|refund|policy/i.test(lower) && !/hotel|stay|room/i.test(lower)) {
-        return [];
-    }
-    const knownLocations = hotels.map((h) => h.location).filter(Boolean);
-    const parsed = (0, nlp_search_1.parseNaturalLanguageHotelQuery)(userMessage, knownLocations);
-    let candidates = hotels.filter((h) => {
-        if (parsed.extractedLocation &&
-            !h.location.toLowerCase().includes(parsed.extractedLocation.toLowerCase())) {
-            return false;
-        }
-        if (parsed.maxPrice && h.price > parsed.maxPrice)
-            return false;
-        if (parsed.minRating && h.rating > 0 && h.rating < parsed.minRating)
-            return false;
-        return true;
-    });
-    if (candidates.length === 0) {
-        candidates = hotels;
-    }
-    return candidates
-        .map((hotel) => ({
-        hotel,
-        score: (0, nlp_search_1.computeLocalHybridScore)(userMessage, parsed, hotel),
-    }))
-        .sort((a, b) => b.score - a.score)
-        .slice(0, 3)
-        .map((r) => r.hotel);
-}
-// Conversational AI Concierge powered by Google Gemini Free Tier (gemini-3.8-flash Interactions API)
-// with automatic zero-key fallback if GEMINI_API_KEY is not yet set
-const conciergeChat = async (req, res, next) => {
-    try {
-        const userMessage = String(req.body?.message || "").trim();
-        const previousInteractionId = req.body?.previousInteractionId
-            ? String(req.body.previousInteractionId)
-            : undefined;
-        if (!userMessage) {
-            res.status(400).json({ message: "Message is required" });
-            return;
-        }
-        const [hotelDocs, activeOffers] = await Promise.all([
-            Hotel_1.default.find({}),
-            (0, offer_1.findActiveOffers)().catch(() => []),
-        ]);
-        const hotels = hotelDocs.map(Hotel_1.normalizeHotelDoc);
-        const recommendedHotels = selectRelevantHotelsForMessage(userMessage, hotels);
-        const activeOffersSummary = activeOffers.length > 0
-            ? activeOffers
-                .map((o) => `${o.code} (${o.discountPercent}% off${o.minNights > 1 ? `, ${o.minNights}+ nights` : ""}${o.allowedRoomTypes?.length
-                ? `, ${o.allowedRoomTypes.join("/")} rooms`
-                : ""})`)
-                .join(", ")
-            : "No active promo codes at the moment.";
-        // Priority 1: Google Gemini Free Tier (gemini-3.8-flash via Interactions API)
-        if ((0, gemini_1.isGeminiConfigured)()) {
-            try {
-                const catalogSummary = hotels
-                    .map((h) => `- ${h.name} (${h.location}): Base $${h.price}/night, Rating ${h.rating || "New"}★ (${h.reviews || 0} reviews), Tags: [${(h.tags || []).join(", ")}], Amenities: [${(h.amenities || []).join(", ")}]. ${h.description}`)
-                    .join("\n");
-                const geminiTurn = await (0, gemini_1.runGeminiConciergeTurn)({
-                    userMessage,
-                    hotelsCatalogSummary: catalogSummary,
-                    activeOffersSummary,
-                    previousInteractionId,
-                });
-                if (geminiTurn) {
-                    res.status(200).json({
-                        reply: geminiTurn.reply,
-                        interactionId: geminiTurn.interactionId,
-                        provider: geminiTurn.modelUsed || gemini_1.GEMINI_CHAT_MODEL,
-                        recommendedHotels,
-                    });
-                    return;
-                }
-            }
-            catch (geminiErr) {
-                console.warn("Gemini concierge fallback triggered:", geminiErr?.message ?? geminiErr);
-            }
-        }
-        // Priority 2: Built-in Zero-Key Fallback Advisor
-        const lower = userMessage.toLowerCase();
-        const knownLocations = hotels.map((h) => h.location).filter(Boolean);
-        const parsed = (0, nlp_search_1.parseNaturalLanguageHotelQuery)(userMessage, knownLocations);
-        if (/promo|discount|coupon|code|offer|deal/i.test(lower)) {
-            const offerLines = activeOffers.length > 0
-                ? activeOffers
-                    .map((o) => `• **${o.code}** — ${o.discountPercent}% off (${o.subtitle || o.title})`)
-                    .join("\n")
-                : "There are no active promo codes right now—check back on our Offers page soon!";
-            res.status(200).json({
-                reply: `Here are StayLux's current active promo codes you can apply inside the Booking Dialog:\n${offerLines}`,
-                provider: "local-fallback",
-                recommendedHotels: hotels.slice(0, 2),
-            });
-            return;
-        }
-        if (/whatsapp|payment|pay|card|cancel|refund|policy/i.test(lower)) {
-            res.status(200).json({
-                reply: "StayLux uses our **Instant WhatsApp Store Checkout** and **Pay at Property** options—no upfront credit card required! Your room dates are reserved with a `SLX-...` reference, and most properties offer **free cancellation up to 48 hours** before check-in.",
-                provider: "local-fallback",
-                recommendedHotels: [],
-            });
-            return;
-        }
-        if (/itinerary|plan|things to do|trip|schedule|days in/i.test(lower)) {
-            await (0, destination_1.ensureDefaultDestinations)().catch(() => { });
-            const dbDestinations = await Destination_1.default.find({ isActive: true }).catch(() => []);
-            const matchedDest = dbDestinations.find((d) => lower.includes(d.city.toLowerCase().split(" ")[0]) ||
-                lower.includes(d.country.toLowerCase()));
-            if (matchedDest && matchedDest.highlights?.length > 0) {
-                const cityHotels = hotels.filter((h) => h.location.toLowerCase().includes(matchedDest.city.toLowerCase().split(" ")[0]) ||
-                    h.location.toLowerCase().includes(matchedDest.filterKey.toLowerCase()));
-                res.status(200).json({
-                    reply: `Here is our curated luxury **${matchedDest.city}** itinerary:\n\n${matchedDest.highlights
-                        .map((line, i) => `• **Day ${i + 1}:** ${line}`)
-                        .join("\n")}\n\nRecommended StayLux properties in ${matchedDest.city}:`,
-                    provider: "local-fallback",
-                    recommendedHotels: cityHotels.slice(0, 2),
-                });
-                return;
-            }
-            const matchedCity = Object.keys(CITY_ITINERARIES).find((city) => lower.includes(city));
-            if (matchedCity) {
-                const cityHotels = hotels.filter((h) => h.location.toLowerCase().includes(matchedCity));
-                const cityTitle = matchedCity.charAt(0).toUpperCase() + matchedCity.slice(1);
-                res.status(200).json({
-                    reply: `Here is a curated 3-day luxury **${cityTitle}** itinerary:\n\n${CITY_ITINERARIES[matchedCity]
-                        .map((line) => `• ${line}`)
-                        .join("\n")}\n\nRecommended StayLux properties in ${cityTitle}:`,
-                    provider: "local-fallback",
-                    recommendedHotels: cityHotels.slice(0, 2),
-                });
-                return;
-            }
-        }
-        const filterSummary = [
-            parsed.extractedLocation ? `in **${parsed.extractedLocation}**` : "",
-            parsed.maxPrice ? `under **$${parsed.maxPrice}/night**` : "",
-            parsed.minRating ? `rated **${parsed.minRating}★+**` : "",
-        ]
-            .filter(Boolean)
-            .join(" ");
-        const intro = recommendedHotels.length > 0
-            ? `I found ${recommendedHotels.length} StayLux ${recommendedHotels.length === 1 ? "property" : "properties"} ${filterSummary || "matching your preferences"}:\n` +
-                recommendedHotels
-                    .map((h) => `• **${h.name}** (${h.location}) — **$${h.price}/night**, ${h.rating ? `${h.rating}★` : "New"}`)
-                    .join("\n")
-            : "Let me know your preferred city or budget and I'll recommend the best StayLux hotels!";
-        res.status(200).json({
-            reply: intro,
-            provider: "local-fallback",
-            recommendedHotels,
-        });
-    }
-    catch (error) {
-        next(error);
-    }
-};
-exports.conciergeChat = conciergeChat;
+var concierge_1 = require("./concierge");
+Object.defineProperty(exports, "conciergeChat", { enumerable: true, get: function () { return concierge_1.conciergeChat; } });

@@ -8,6 +8,7 @@ const contact_1 = require("../application/contact");
 const authentication_middleware_1 = require("./middlewares/authentication-middleware");
 const authorization_middleware_1 = require("./middlewares/authorization-middleware");
 const rate_limit_middleware_1 = require("./middlewares/rate-limit-middleware");
+const security_middleware_1 = require("./middlewares/security-middleware");
 const contactRouter = express_1.default.Router();
 const contactLimiter = (0, rate_limit_middleware_1.createRateLimiter)(5, 60000);
 contactRouter
@@ -16,5 +17,5 @@ contactRouter
     .get(authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, contact_1.getAllContacts);
 contactRouter
     .route("/:id/status")
-    .patch(authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, contact_1.updateContactStatus);
+    .patch((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, contact_1.updateContactStatus);
 exports.default = contactRouter;
