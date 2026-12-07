@@ -5,16 +5,20 @@ import {
   getAllPartnerApplications,
   reviewPartnerApplication,
   revokePartnerAccess,
+  deleteMyPartnerProfile,
 } from "../application/partner";
 import { isAuthenticated } from "./middlewares/authentication-middleware";
-import { isAdmin } from "./middlewares/authorization-middleware";
+import { isAdmin, isHotelPartner } from "./middlewares/authorization-middleware";
 import { createRateLimiter } from "./middlewares/rate-limit-middleware";
 import { validateObjectId } from "./middlewares/security-middleware";
 
 const partnerRouter = express.Router();
 const partnerApplyLimiter = createRateLimiter(5, 5 * 60_000);
 
-partnerRouter.route("/me").get(isAuthenticated, getMyPartnerStatus);
+partnerRouter
+  .route("/me")
+  .get(isAuthenticated, getMyPartnerStatus)
+  .delete(isAuthenticated, isHotelPartner, deleteMyPartnerProfile);
 partnerRouter
   .route("/apply")
   .post(partnerApplyLimiter, isAuthenticated, submitPartnerApplication);

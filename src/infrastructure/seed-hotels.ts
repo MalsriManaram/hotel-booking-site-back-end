@@ -68,6 +68,33 @@ export async function ensureExistingHotelsPartnerReady() {
         patch.contactPhone =
           sample?.contactPhone || patch.whatsappNumber || doc.whatsappNumber;
       }
+      if (!doc.payoutBankDetails?.accountNumber) {
+        const banks = [
+          {
+            bankName: "Bank of Ceylon",
+            branchName: "Corporate Branch",
+            swiftCode: "BCEYLKLX",
+          },
+          {
+            bankName: "Commercial Bank of Ceylon PLC",
+            branchName: "City Office",
+            swiftCode: "CCEYLKLX",
+          },
+          {
+            bankName: "Hatton National Bank PLC",
+            branchName: "Head Office Branch",
+            swiftCode: "HBLILKLX",
+          },
+        ];
+        const bank = banks[idx % banks.length];
+        patch.payoutBankDetails = {
+          bankName: bank.bankName,
+          branchName: bank.branchName,
+          accountName: `${doc.name || "Partner Hotel"} Hospitality (Pvt) Ltd`,
+          accountNumber: `20007100${String(1000 + idx).slice(-4)}`,
+          swiftCode: bank.swiftCode,
+        };
+      }
       if (!doc.approvalStatus) {
         patch.approvalStatus = "approved";
       }

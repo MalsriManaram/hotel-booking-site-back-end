@@ -2,13 +2,24 @@ import { Request, Response, NextFunction } from "express";
 import { z } from "zod";
 import { clerkClient } from "@clerk/express";
 import PartnerApplication from "../infrastructure/schemas/PartnerApplication";
+import Hotel from "../infrastructure/schemas/Hotel";
+import Booking from "../infrastructure/schemas/Booking";
+import Offer from "../infrastructure/schemas/Offer";
 import ValidationError from "../domain/errors/validation-error";
 import NotFoundError from "../domain/errors/not-found-error";
+import ForbiddenError from "../domain/errors/forbidden-error";
 import {
   getUserRole,
   invalidateRoleCache,
 } from "../api/middlewares/authorization-middleware";
 import { escapeHtml, getMailTransporter } from "./contact";
+import { removeHotelVector } from "./embedding";
+import { invalidateHotelFiltersCache } from "./hotel-filters";
+import { syncBookingLifecycleStatuses } from "./booking-helpers";
+import {
+  anonymizeGuestData,
+  assertGuestAccountDeletable,
+} from "./account";
 import logger from "../infrastructure/logger";
 
 const PartnerApplicationDTO = z.object({
@@ -269,6 +280,152 @@ export const revokePartnerAccess = async (
     res.status(200).json({
       message: "Partner access revoked",
       application,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const deleteMyPartnerProfile = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const userId = (req as any)?.auth?.userId;
+    const role = await getUserRole(req);
+    const mode =
+      req.body?.mode === "delete_account" ? "delete_account" : "close_partner";
+
+    if (role === "admin") {
+      throw new ForbiddenError("Admin accounts cannot be deleted here.");
+    }
+
+    const myHotels = await Hotel.find({ ownerId: userId }, { _id: 1, name: 1 });
+    const hotelIds = myHotels.map((h) => h._id);
+
+    if (hotelIds.length > 0) {
+      await syncBookingLifecycleStatuses({ hotelId: { $in: hotelIds } });
+      const now = new Date();
+
+      const activeStays = await Booking.countDocuments({
+        hotelId: { $in: hotelIds },
+        status: { $in: ["Confirmed", "Checked_In", "Ongoing"] },
+        departureDate: { $gte: now },
+      });
+      if (activeStays > 0) {
+        throw new ValidationError(
+          `Cannot close partner profile while ${activeStays} confirmed upcoming stay(s) exist at your properties.`
+        );
+      }
+
+      const unsettledPayouts = await Booking.countDocuments({
+        hotelId: { $in: hotelIds },
+        payoutStatus: { $in: ["Escrow_Held", "Payable", "Overdue"] },
+      });
+      if (unsettledPayouts > 0) {
+        throw new ValidationError(
+          `Cannot close partner profile while ${unsettledPayouts} booking payout(s) are still pending settlement from StayLux Admin.`
+        );
+      }
+    }
+
+    if (mode === "delete_account") {
+      await assertGuestAccountDeletable(userId);
+    }
+
+    // Release unpaid holds, archive/unlist properties, deactivate offers & vectors
+    if (hotelIds.length > 0) {
+      await Promise.all([
+        Booking.updateMany(
+          {
+            hotelId: { $in: hotelIds },
+            status: { $in: ["Pending_Payment", "Pending_Confirmation"] },
+          },
+          {
+            $set: {
+              status: "Canceled",
+              paymentStatus: "Expired",
+              payoutStatus: "Voided",
+              commissionStatus: "Waived",
+              canceledBy: "hotel",
+              cancellationReason: "Hotel partner closed account",
+            },
+          }
+        ),
+        Hotel.updateMany(
+          { _id: { $in: hotelIds } },
+          {
+            $set: {
+              isListed: false,
+              approvalStatus: "suspended",
+              rejectionReason: "Partner closed profile",
+              payoutBankDetails: {
+                bankName: "",
+                branchName: "",
+                accountName: "",
+                accountNumber: "",
+                swiftCode: "",
+              },
+            },
+          }
+        ),
+        Offer.updateMany(
+          { hotelId: { $in: hotelIds } },
+          { $set: { isActive: false } }
+        ),
+        ...hotelIds.map((hid) => removeHotelVector(String(hid)).catch(() => {})),
+      ]);
+      invalidateHotelFiltersCache();
+    }
+
+    await PartnerApplication.updateMany(
+      { userId },
+      {
+        $set: {
+          status: "rejected",
+          rejectionReason: "Closed by hotel partner",
+          reviewedAt: new Date(),
+        },
+      }
+    );
+
+    if (mode === "delete_account") {
+      await anonymizeGuestData(userId);
+      try {
+        await clerkClient.users.deleteUser(userId);
+      } catch (err: any) {
+        logger.warn("Clerk partner account delete warning:", err?.message ?? err);
+      }
+      invalidateRoleCache(userId);
+      res.status(200).json({
+        message:
+          "Your hotel listings have been closed and your entire StayLux account has been permanently deleted.",
+        deletedAccount: true,
+      });
+      return;
+    }
+
+    // Downgrade Clerk role back to standard guest
+    try {
+      const user = await clerkClient.users.getUser(userId);
+      if (user?.publicMetadata?.role !== "admin") {
+        await clerkClient.users.updateUserMetadata(userId, {
+          publicMetadata: {
+            ...(user.publicMetadata || {}),
+            role: "user",
+          },
+        });
+      }
+      invalidateRoleCache(userId);
+    } catch (err: any) {
+      logger.warn("Clerk partner close downgrade warning:", err?.message ?? err);
+    }
+
+    res.status(200).json({
+      message:
+        "Your Hotel Partner profile has been closed and all properties unlisted. Your standard guest login remains active.",
+      deletedAccount: false,
     });
   } catch (error) {
     next(error);

@@ -6,26 +6,26 @@ import NotFoundError from "../domain/errors/not-found-error";
 
 const DEFAULT_FAQS = [
   {
-    category: "Reservations & WhatsApp",
-    question: "How does StayLux Instant WhatsApp Store Checkout work?",
+    category: "Reservations & Bank Transfer",
+    question: "How does StayLux Bank Transfer Booking work?",
     answer:
-      "When you complete the Booking Dialog on any property, StayLux immediately locks your room dates in our system, assigns a unique SLX-... booking reference, and opens a pre-formatted WhatsApp confirmation message with our 24/7 reservations desk. No upfront credit card is required to hold your room.",
+      "When you complete the Booking Dialog on any property, StayLux places a 12-hour room hold with a unique SLX-... booking reference and displays StayLux's official bank account details. Transfer the amount and submit your receipt via StayLux Admin WhatsApp, Admin Email, or My Bookings. Once Admin verifies the transfer, your official Booking Confirmed email is sent.",
     order: 1,
     isPublished: true,
   },
   {
-    category: "Reservations & WhatsApp",
-    question: "Can I choose to Pay at the Property instead?",
+    category: "Reservations & Bank Transfer",
+    question: "Can I pay at the hotel on arrival?",
     answer:
-      "Yes! Inside the Booking Dialog, select 'Pay at Property on Arrival' under Checkout Option. Your reservation is confirmed immediately and you settle directly at the hotel front desk in local currency or card upon check-in.",
+      "No. To protect both guests and partner properties, StayLux operates exclusively via verified Bank Transfer to StayLux's official account. All guest communication and booking confirmations are managed by StayLux Admin.",
     order: 2,
     isPublished: true,
   },
   {
     category: "Cancellations & Policies",
-    question: "What is the cancellation policy for reservations?",
+    question: "What is the cancellation and refund policy?",
     answer:
-      "Most StayLux properties include complimentary cancellation up to 48 hours prior to check-in (exact hours are displayed on every hotel page). You can cancel upcoming reservations in one click from your My Account → My Bookings tab.",
+      "Unpaid 12-hour holds can be canceled anytime (or auto-expire after 12 hours). Paid & confirmed bookings can be self-canceled in My Account → My Bookings up to 7 days before your arrival date for a full bank transfer refund. Cancellations within 7 days of arrival are non-refundable.",
     order: 3,
     isPublished: true,
   },

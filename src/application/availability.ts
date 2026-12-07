@@ -12,7 +12,7 @@ import ValidationError from "../domain/errors/validation-error";
 import { checkIsAdminRequest } from "../api/middlewares/authorization-middleware";
 import { upsertHotelVector } from "./embedding";
 
-export const INACTIVE_BOOKING_STATUSES = ["Canceled", "No_Show"];
+export const INACTIVE_BOOKING_STATUSES = ["Canceled", "No_Show", "Expired"];
 
 export function toDateKey(d: Date): string {
   const year = d.getFullYear();
@@ -45,6 +45,26 @@ export async function computeNightlyOccupancyMap(
   windowStart: Date,
   windowEnd: Date
 ) {
+  // Release any expired 12-hour unpaid holds for this hotel before checking inventory
+  await Booking.updateMany(
+    {
+      hotelId,
+      status: { $in: ["Pending_Payment", "Pending_Confirmation"] },
+      paymentStatus: { $in: ["Awaiting_Bank_Transfer", "Pending_WhatsApp"] },
+      paymentExpiresAt: { $ne: null, $lt: new Date() },
+    },
+    {
+      $set: {
+        status: "Expired",
+        paymentStatus: "Expired",
+        payoutStatus: "Voided",
+        commissionStatus: "Waived",
+        canceledBy: "system",
+        cancellationReason: "Unpaid bank transfer hold expired automatically",
+      },
+    }
+  );
+
   const [activeBookings, blocks] = await Promise.all([
     Booking.find(
       {

@@ -447,7 +447,7 @@ export async function runGeminiConciergeTurn(params: {
     params.activeOffersSummary
       ? `Active promos: ${params.activeOffersSummary}`
       : "",
-    "Booking: Direct hotel WhatsApp or Pay at Property (SLX ref).",
+    "Booking: Bank transfer only to StayLux Admin (12h room hold, SLX ref, manual Admin verification, 7-day refund policy; never promise pay-at-hotel or direct hotel contact).",
     isComplex
       ? "Provide a clear, structured comparison or itinerary in <=180 words. Bold hotel names & prices."
       : "Reply warmly in <=95 words. Bold hotel names & prices.",

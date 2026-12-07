@@ -16,6 +16,7 @@ import ValidationError from "../domain/errors/validation-error";
 import { CreateHotelDTO, UpdateHotelDTO } from "../domain/dtos/hotel";
 import { removeHotelVector, upsertHotelVector } from "./embedding";
 import { invalidateHotelFiltersCache } from "./hotel-filters";
+import { syncBookingLifecycleStatuses } from "./booking-helpers";
 import { checkIsAdminRequest } from "../api/middlewares/authorization-middleware";
 import {
   computeNightlyOccupancyMap,
@@ -53,7 +54,9 @@ export const getAdminAllHotels = async (
   try {
     await ensureExistingHotelsPartnerReady();
     const hotels = await Hotel.find().sort({ createdAt: -1 });
-    res.status(200).json(hotels.map(normalizeHotelDoc));
+    res
+      .status(200)
+      .json(hotels.map((h) => normalizeHotelDoc(h, { includePrivateContact: true })));
   } catch (error) {
     next(error);
   }
@@ -97,16 +100,21 @@ export const getHotelById = async (
       (!hotel.approvalStatus || hotel.approvalStatus === "approved") &&
       hotel.isListed !== false;
 
-    if (!isPubliclyVisible) {
-      const userId = (req as any)?.auth?.userId;
-      const isOwner = Boolean(userId && hotel.ownerId && hotel.ownerId === userId);
-      const isAdminReq = userId ? await checkIsAdminRequest(req) : false;
-      if (!isOwner && !isAdminReq) {
-        throw new NotFoundError("Hotel not found");
-      }
+    const userId = (req as any)?.auth?.userId;
+    const isOwner = Boolean(userId && hotel.ownerId && hotel.ownerId === userId);
+    const isAdminReq = userId ? await checkIsAdminRequest(req) : false;
+
+    if (!isPubliclyVisible && !isOwner && !isAdminReq) {
+      throw new NotFoundError("Hotel not found");
     }
 
-    res.status(200).json(normalizeHotelDoc(hotel));
+    res
+      .status(200)
+      .json(
+        normalizeHotelDoc(hotel, {
+          includePrivateContact: isOwner || isAdminReq,
+        })
+      );
   } catch (error) {
     next(error);
   }
@@ -285,6 +293,7 @@ export const createHotel = async (
       whatsappNumber: (data.whatsappNumber || "").replace(/[^0-9+]/g, ""),
       contactEmail: data.contactEmail || "",
       contactPhone: data.contactPhone || "",
+      payoutBankDetails: data.payoutBankDetails,
       isListed: data.isListed ?? true,
       commissionRate: data.commissionRate ?? null,
       approvalStatus: "approved",
@@ -295,7 +304,9 @@ export const createHotel = async (
       logger.warn("Vector sync warning on createHotel:", err?.message ?? err)
     );
 
-    res.status(201).json(normalizeHotelDoc(created));
+    res
+      .status(201)
+      .json(normalizeHotelDoc(created, { includePrivateContact: true }));
   } catch (error) {
     next(error);
   }
@@ -383,7 +394,9 @@ export const updateHotel = async (
       );
     }
 
-    res.status(200).json(normalizeHotelDoc(updated));
+    res
+      .status(200)
+      .json(normalizeHotelDoc(updated, { includePrivateContact: true }));
   } catch (error) {
     next(error);
   }
@@ -429,7 +442,7 @@ export const updateHotelApproval = async (
 
     res.status(200).json({
       message: `Hotel status updated to ${approvalStatus}`,
-      hotel: normalizeHotelDoc(hotel),
+      hotel: normalizeHotelDoc(hotel, { includePrivateContact: true }),
     });
   } catch (error) {
     next(error);
@@ -456,30 +469,61 @@ export const getAdminDashboardStats = async (
       Contact.countDocuments({ status: { $ne: "resolved" } }),
     ]);
 
+    if (bookings.length > 0) {
+      await syncBookingLifecycleStatuses(bookings);
+    }
+
     const now = new Date();
     let totalRevenue = 0;
     let ongoingCount = 0;
     let completedCount = 0;
     let canceledCount = 0;
-    let whatsappPendingCount = 0;
+    let pendingBankVerifyCount = 0;
+    let proofSubmittedCount = 0;
+    let pendingRefundCount = 0;
+    let overduePayoutCount = 0;
 
-    for (const b of bookings) {
-      const amount = Number((b as any).payment) || 0;
-      if (b.status === "Canceled") {
+    for (const b of bookings as any[]) {
+      const amount = Number(b.finalAmount ?? b.payment) || 0;
+      if (b.refundStatus === "Refund_Pending") {
+        pendingRefundCount += 1;
+      }
+      if (b.payoutStatus === "Overdue") {
+        overduePayoutCount += 1;
+      }
+      if (
+        b.status === "Canceled" ||
+        b.status === "No_Show" ||
+        b.status === "Expired"
+      ) {
         canceledCount += 1;
+        continue;
+      }
+
+      const isAwaitingVerification =
+        b.status === "Pending_Payment" ||
+        b.status === "Pending_Confirmation" ||
+        b.paymentStatus === "Awaiting_Bank_Transfer" ||
+        b.paymentStatus === "Proof_Submitted" ||
+        b.paymentStatus === "Pending_WhatsApp";
+
+      if (isAwaitingVerification) {
+        pendingBankVerifyCount += 1;
+        if (b.paymentStatus === "Proof_Submitted") {
+          proofSubmittedCount += 1;
+        }
+        ongoingCount += 1;
+        continue;
+      }
+
+      totalRevenue += amount;
+      if (
+        b.status === "Completed" ||
+        (b.departureDate && new Date(b.departureDate) < now)
+      ) {
+        completedCount += 1;
       } else {
-        totalRevenue += amount;
-        if (
-          b.status === "Completed" ||
-          (b.departureDate && new Date(b.departureDate) < now)
-        ) {
-          completedCount += 1;
-        } else {
-          ongoingCount += 1;
-        }
-        if ((b as any).paymentStatus === "Pending_WhatsApp") {
-          whatsappPendingCount += 1;
-        }
+        ongoingCount += 1;
       }
     }
 
@@ -488,11 +532,15 @@ export const getAdminDashboardStats = async (
       pendingHotelsCount,
       pendingPartnerAppsCount,
       totalBookings: bookings.length,
-      totalRevenue,
+      totalRevenue: Math.round(totalRevenue * 100) / 100,
       ongoingCount,
       completedCount,
       canceledCount,
-      whatsappPendingCount,
+      pendingBankVerifyCount,
+      proofSubmittedCount,
+      pendingRefundCount,
+      overduePayoutCount,
+      whatsappPendingCount: pendingBankVerifyCount,
       unreadContactsCount,
     });
   } catch (error) {

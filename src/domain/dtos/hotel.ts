@@ -70,6 +70,15 @@ export const CreateHotelDTO = z.object({
     .optional()
     .default(""),
   contactPhone: z.string().max(30).optional().default(""),
+  payoutBankDetails: z
+    .object({
+      bankName: z.string().trim().max(120).optional().default(""),
+      branchName: z.string().trim().max(120).optional().default(""),
+      accountName: z.string().trim().max(120).optional().default(""),
+      accountNumber: z.string().trim().max(64).optional().default(""),
+      swiftCode: z.string().trim().max(32).optional().default(""),
+    })
+    .optional(),
   isListed: z.boolean().optional(),
   commissionRate: z.coerce.number().min(0).max(50).nullable().optional(),
 });

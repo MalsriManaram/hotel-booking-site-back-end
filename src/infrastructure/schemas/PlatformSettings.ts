@@ -1,6 +1,56 @@
 import mongoose from "mongoose";
 
 export type PlatformAiMode = "auto" | "minimal" | "full" | "off";
+export type PayoutReleaseRule = "after_cancel_cutoff" | "after_checkin";
+
+export interface PlatformBankDetails {
+  bankName: string;
+  branchName: string;
+  accountName: string;
+  accountNumber: string;
+  swiftCode: string;
+  instructions: string;
+}
+
+const DEFAULT_BANK_INSTRUCTIONS =
+  "Transfer the exact booking total using your SLX booking reference in the bank transfer remarks, then send your payment slip via StayLux Admin WhatsApp, email, or upload it directly on this page before the 12-hour hold expires.";
+
+export const DEFAULT_BANK_DETAILS: PlatformBankDetails = {
+  bankName: "Commercial Bank of Ceylon PLC",
+  branchName: "Colombo 03 Corporate Branch",
+  accountName: "StayLux Hospitality (Pvt) Ltd",
+  accountNumber: "100048297310",
+  swiftCode: "CCEYLKLX",
+  instructions: DEFAULT_BANK_INSTRUCTIONS,
+};
+
+const bankDetailsSchema = new mongoose.Schema(
+  {
+    bankName: { type: String, default: DEFAULT_BANK_DETAILS.bankName, trim: true },
+    branchName: {
+      type: String,
+      default: DEFAULT_BANK_DETAILS.branchName,
+      trim: true,
+    },
+    accountName: {
+      type: String,
+      default: DEFAULT_BANK_DETAILS.accountName,
+      trim: true,
+    },
+    accountNumber: {
+      type: String,
+      default: DEFAULT_BANK_DETAILS.accountNumber,
+      trim: true,
+    },
+    swiftCode: { type: String, default: DEFAULT_BANK_DETAILS.swiftCode, trim: true },
+    instructions: {
+      type: String,
+      default: DEFAULT_BANK_INSTRUCTIONS,
+      trim: true,
+    },
+  },
+  { _id: false }
+);
 
 const platformSettingsSchema = new mongoose.Schema(
   {
@@ -26,6 +76,33 @@ const platformSettingsSchema = new mongoose.Schema(
       min: 0,
       max: 50000,
     },
+    bankDetails: {
+      type: bankDetailsSchema,
+      default: () => ({ ...DEFAULT_BANK_DETAILS }),
+    },
+    paymentHoldHours: {
+      type: Number,
+      default: 12,
+      min: 1,
+      max: 168,
+    },
+    freeCancellationDays: {
+      type: Number,
+      default: 7,
+      min: 0,
+      max: 60,
+    },
+    payoutReleaseRule: {
+      type: String,
+      enum: ["after_cancel_cutoff", "after_checkin"],
+      default: "after_cancel_cutoff",
+    },
+    payoutGraceDays: {
+      type: Number,
+      default: 3,
+      min: 1,
+      max: 30,
+    },
     updatedBy: {
       type: String,
       default: null,
@@ -49,14 +126,25 @@ export function invalidatePlatformSettingsCache() {
 }
 
 export async function getPlatformSettings() {
-  let settings = await PlatformSettings.findOne({ key: "global" });
+  let settings: any = await PlatformSettings.findOne({ key: "global" });
   if (!settings) {
     settings = await PlatformSettings.create({
       key: "global",
       defaultCommissionRate: 10,
       aiMode: "auto",
       dailyAiCallLimit: 200,
+      bankDetails: { ...DEFAULT_BANK_DETAILS },
+      paymentHoldHours: 12,
+      freeCancellationDays: 7,
+      payoutReleaseRule: "after_cancel_cutoff",
+      payoutGraceDays: 3,
     });
+  } else if (
+    !settings.bankDetails?.bankName &&
+    !settings.bankDetails?.accountNumber
+  ) {
+    settings.bankDetails = { ...DEFAULT_BANK_DETAILS };
+    await settings.save();
   }
   cachedSettings = settings.toObject();
   cachedSettingsExpiresAt = Date.now() + SETTINGS_CACHE_TTL_MS;
@@ -67,19 +155,37 @@ export async function getCachedPlatformSettings(): Promise<{
   defaultCommissionRate: number;
   aiMode: PlatformAiMode;
   dailyAiCallLimit: number;
+  bankDetails: PlatformBankDetails;
+  paymentHoldHours: number;
+  freeCancellationDays: number;
+  payoutReleaseRule: PayoutReleaseRule;
+  payoutGraceDays: number;
 }> {
-  if (cachedSettings && Date.now() < cachedSettingsExpiresAt) {
-    return {
-      defaultCommissionRate: Number(cachedSettings.defaultCommissionRate ?? 10),
-      aiMode: (cachedSettings.aiMode as PlatformAiMode) || "auto",
-      dailyAiCallLimit: Number(cachedSettings.dailyAiCallLimit ?? 200),
-    };
-  }
-  const doc = await getPlatformSettings();
+  const src =
+    cachedSettings && Date.now() < cachedSettingsExpiresAt
+      ? cachedSettings
+      : (await getPlatformSettings()).toObject();
+
   return {
-    defaultCommissionRate: Number(doc.defaultCommissionRate ?? 10),
-    aiMode: ((doc as any).aiMode as PlatformAiMode) || "auto",
-    dailyAiCallLimit: Number((doc as any).dailyAiCallLimit ?? 200),
+    defaultCommissionRate: Number(src.defaultCommissionRate ?? 10),
+    aiMode: (src.aiMode as PlatformAiMode) || "auto",
+    dailyAiCallLimit: Number(src.dailyAiCallLimit ?? 200),
+    bankDetails: {
+      bankName: src.bankDetails?.bankName || DEFAULT_BANK_DETAILS.bankName,
+      branchName: src.bankDetails?.branchName || DEFAULT_BANK_DETAILS.branchName,
+      accountName: src.bankDetails?.accountName || DEFAULT_BANK_DETAILS.accountName,
+      accountNumber:
+        src.bankDetails?.accountNumber || DEFAULT_BANK_DETAILS.accountNumber,
+      swiftCode: src.bankDetails?.swiftCode || DEFAULT_BANK_DETAILS.swiftCode,
+      instructions: src.bankDetails?.instructions || DEFAULT_BANK_INSTRUCTIONS,
+    },
+    paymentHoldHours: Math.max(1, Number(src.paymentHoldHours ?? 12)),
+    freeCancellationDays: Math.max(0, Number(src.freeCancellationDays ?? 7)),
+    payoutReleaseRule:
+      src.payoutReleaseRule === "after_checkin"
+        ? "after_checkin"
+        : "after_cancel_cutoff",
+    payoutGraceDays: Math.max(1, Number(src.payoutGraceDays ?? 3)),
   };
 }
 

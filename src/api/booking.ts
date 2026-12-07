@@ -1,13 +1,14 @@
 import express from "express";
 import {
   createBooking,
+  submitPaymentProof,
   getBookingsbyUserId,
   cancelBooking,
   getBookingsbyHotelId,
   getAllBookings,
   getPartnerBookings,
   updateBookingStatusAdmin,
-  updateBookingStatusPartner,
+  markBookingRefundedAdmin,
   validatePromoEndpoint,
 } from "./../application/booking";
 import { isAuthenticated } from "./middlewares/authentication-middleware";
@@ -31,19 +32,14 @@ bookingRouter
   .route("/promo/validate")
   .post(promoValidateLimiter, validatePromoEndpoint);
 bookingRouter.route("/cancel").post(isAuthenticated, cancelBooking);
+bookingRouter
+  .route("/:id/payment-proof")
+  .post(validateObjectId("id"), isAuthenticated, submitPaymentProof);
 
-// Hotel Partner bookings routes
+// Hotel Partner bookings route (strictly read-only & privacy-masked)
 bookingRouter
   .route("/partner")
   .get(isAuthenticated, isHotelPartner, getPartnerBookings);
-bookingRouter
-  .route("/partner/:id/status")
-  .patch(
-    validateObjectId("id"),
-    isAuthenticated,
-    isHotelPartner,
-    updateBookingStatusPartner
-  );
 
 bookingRouter
   .route("/hotels/:id")
@@ -56,6 +52,14 @@ bookingRouter
     isAuthenticated,
     isAdmin,
     updateBookingStatusAdmin
+  );
+bookingRouter
+  .route("/:id/refund")
+  .patch(
+    validateObjectId("id"),
+    isAuthenticated,
+    isAdmin,
+    markBookingRefundedAdmin
   );
 
 export default bookingRouter;

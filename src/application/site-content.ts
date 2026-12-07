@@ -110,27 +110,73 @@ const UpdateSiteContentDTO = z.object({
   exchangeRates: z.array(ExchangeRateDTO).min(1).max(20).optional(),
 });
 
+function pickText(val: unknown, fallback: string): string {
+  return typeof val === "string" && val.trim().length > 0 ? val : fallback;
+}
+
 function mergeWithDefaults(doc: any) {
   const raw = doc ? (typeof doc.toObject === "function" ? doc.toObject() : doc) : {};
+  const rawAbout = raw.about || {};
+  const rawContact = raw.contact || {};
+  const defAbout = DEFAULT_SITE_CONTENT.about;
+  const defContact = DEFAULT_SITE_CONTENT.contact;
+
   return {
     about: {
-      ...DEFAULT_SITE_CONTENT.about,
-      ...(raw.about || {}),
+      eyebrow: pickText(rawAbout.eyebrow, defAbout.eyebrow),
+      headline: pickText(rawAbout.headline, defAbout.headline),
+      subtitle: pickText(rawAbout.subtitle, defAbout.subtitle),
+      heroImage: pickText(rawAbout.heroImage, defAbout.heroImage),
+      heroBannerTitle: pickText(rawAbout.heroBannerTitle, defAbout.heroBannerTitle),
+      missionTitle: pickText(rawAbout.missionTitle, defAbout.missionTitle),
+      missionText: pickText(rawAbout.missionText, defAbout.missionText),
+      valuesHeading: pickText(rawAbout.valuesHeading, defAbout.valuesHeading),
       values:
-        raw.about?.values && raw.about.values.length > 0
-          ? raw.about.values
-          : DEFAULT_SITE_CONTENT.about.values,
+        Array.isArray(rawAbout.values) && rawAbout.values.length > 0
+          ? rawAbout.values
+          : defAbout.values,
+      teamHeading: pickText(rawAbout.teamHeading, defAbout.teamHeading),
+      teamImage: pickText(rawAbout.teamImage, defAbout.teamImage),
+      teamDescription: pickText(rawAbout.teamDescription, defAbout.teamDescription),
+      globalReachHeading: pickText(
+        rawAbout.globalReachHeading,
+        defAbout.globalReachHeading
+      ),
       highlights:
-        raw.about?.highlights && raw.about.highlights.length > 0
-          ? raw.about.highlights
-          : DEFAULT_SITE_CONTENT.about.highlights,
+        Array.isArray(rawAbout.highlights) && rawAbout.highlights.length > 0
+          ? rawAbout.highlights
+          : defAbout.highlights,
     },
     contact: {
-      ...DEFAULT_SITE_CONTENT.contact,
-      ...(raw.contact || {}),
+      eyebrow: pickText(rawContact.eyebrow, defContact.eyebrow),
+      headline: pickText(rawContact.headline, defContact.headline),
+      subtitle: pickText(rawContact.subtitle, defContact.subtitle),
+      supportTitle: pickText(rawContact.supportTitle, defContact.supportTitle),
+      supportSubtitle: pickText(
+        rawContact.supportSubtitle,
+        defContact.supportSubtitle
+      ),
+      email: pickText(rawContact.email, defContact.email),
+      phone: pickText(rawContact.phone, defContact.phone),
+      whatsappNumber: pickText(
+        rawContact.whatsappNumber,
+        defContact.whatsappNumber
+      ),
+      address: pickText(rawContact.address, defContact.address),
+      mapLocation: pickText(rawContact.mapLocation, defContact.mapLocation),
+      mapTitle: pickText(rawContact.mapTitle, defContact.mapTitle),
+      responseTimeNote: pickText(
+        rawContact.responseTimeNote,
+        defContact.responseTimeNote
+      ),
+      calloutTitle: pickText(rawContact.calloutTitle, defContact.calloutTitle),
+      calloutDescription: pickText(
+        rawContact.calloutDescription,
+        defContact.calloutDescription
+      ),
       socials: {
-        ...DEFAULT_SITE_CONTENT.contact.socials,
-        ...(raw.contact?.socials || {}),
+        ...defContact.socials,
+        ...(rawContact.socials || {}),
       },
     },
     curatedPackages:
@@ -154,41 +200,62 @@ function mergeWithDefaults(doc: any) {
   };
 }
 
+export async function ensureDefaultSiteContent() {
+  let doc: any = await SiteContent.findOne({ key: "main" });
+  if (!doc) {
+    doc = await SiteContent.create({
+      key: "main",
+      about: DEFAULT_SITE_CONTENT.about,
+      contact: DEFAULT_SITE_CONTENT.contact,
+      curatedPackages: DEFAULT_SITE_CONTENT.curatedPackages,
+      loyalty: DEFAULT_SITE_CONTENT.loyalty,
+      exchangeRates: DEFAULT_SITE_CONTENT.exchangeRates,
+    });
+    return doc;
+  }
+
+  let dirty = false;
+  if (!doc.about?.headline || !doc.about?.missionText) {
+    doc.about = { ...DEFAULT_SITE_CONTENT.about, ...(doc.about?.toObject?.() || doc.about || {}) };
+    dirty = true;
+  }
+  if (!doc.contact?.email) {
+    doc.contact = { ...DEFAULT_SITE_CONTENT.contact, ...(doc.contact?.toObject?.() || doc.contact || {}) };
+    dirty = true;
+  }
+  if (!doc.contact?.phone) {
+    doc.contact.phone = DEFAULT_SITE_CONTENT.contact.phone;
+    dirty = true;
+  }
+  if (!doc.contact?.whatsappNumber) {
+    doc.contact.whatsappNumber = DEFAULT_SITE_CONTENT.contact.whatsappNumber;
+    dirty = true;
+  }
+  if (!Array.isArray(doc.curatedPackages) || doc.curatedPackages.length === 0) {
+    doc.curatedPackages = DEFAULT_SITE_CONTENT.curatedPackages;
+    dirty = true;
+  }
+  if (!doc.loyalty?.tiers?.length) {
+    doc.loyalty = DEFAULT_SITE_CONTENT.loyalty;
+    dirty = true;
+  }
+  if (!Array.isArray(doc.exchangeRates) || doc.exchangeRates.length === 0) {
+    doc.exchangeRates = DEFAULT_SITE_CONTENT.exchangeRates;
+    dirty = true;
+  }
+  if (dirty) {
+    await doc.save();
+  }
+  return doc;
+}
+
 export const getSiteContent = async (
   _req: Request,
   res: Response,
   next: NextFunction
 ) => {
   try {
-    let doc: any = await SiteContent.findOne({ key: "main" });
-    if (!doc) {
-      doc = await SiteContent.create({
-        key: "main",
-        about: DEFAULT_SITE_CONTENT.about,
-        contact: DEFAULT_SITE_CONTENT.contact,
-        curatedPackages: DEFAULT_SITE_CONTENT.curatedPackages,
-        loyalty: DEFAULT_SITE_CONTENT.loyalty,
-        exchangeRates: DEFAULT_SITE_CONTENT.exchangeRates,
-      });
-    } else {
-      // Backfill new DB-driven sections onto existing SiteContent documents once
-      let dirty = false;
-      if (!Array.isArray(doc.curatedPackages) || doc.curatedPackages.length === 0) {
-        doc.curatedPackages = DEFAULT_SITE_CONTENT.curatedPackages;
-        dirty = true;
-      }
-      if (!doc.loyalty?.tiers?.length) {
-        doc.loyalty = DEFAULT_SITE_CONTENT.loyalty;
-        dirty = true;
-      }
-      if (!Array.isArray(doc.exchangeRates) || doc.exchangeRates.length === 0) {
-        doc.exchangeRates = DEFAULT_SITE_CONTENT.exchangeRates;
-        dirty = true;
-      }
-      if (dirty) {
-        await doc.save();
-      }
-    }
+    const doc = await ensureDefaultSiteContent();
     res.status(200).json(mergeWithDefaults(doc));
   } catch (error) {
     next(error);

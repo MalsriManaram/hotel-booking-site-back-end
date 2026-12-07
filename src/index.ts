@@ -23,6 +23,12 @@ import destinationRouter from "./api/destination";
 import partnerRouter from "./api/partner";
 import financeRouter from "./api/finance";
 import siteContentRouter from "./api/site-content";
+import accountRouter from "./api/account";
+import { ensureDefaultSiteContent } from "./application/site-content";
+import { getPlatformSettings } from "./infrastructure/schemas/PlatformSettings";
+import { ensureDefaultFaqs } from "./application/faq";
+import { ensureDefaultDestinations } from "./application/destination";
+import { ensureExistingHotelsPartnerReady } from "./infrastructure/seed-hotels";
 
 const app = express();
 const isProduction =
@@ -110,9 +116,21 @@ app.use("/api/destinations", destinationRouter);
 app.use("/api/partners", partnerRouter);
 app.use("/api/finance", financeRouter);
 app.use("/api/site-content", siteContentRouter);
+app.use("/api/account", accountRouter);
 
 app.use(GlobalErrorHandlingMiddleware);
-connectDB();
+connectDB().then((connected) => {
+  if (!connected) return;
+  Promise.allSettled([
+    ensureDefaultSiteContent(),
+    getPlatformSettings(),
+    ensureDefaultFaqs(),
+    ensureDefaultDestinations(),
+    ensureExistingHotelsPartnerReady(),
+  ]).catch((err) => {
+    logger.warn("Startup default content seed warning:", err?.message ?? err);
+  });
+});
 
 const PORT = process.env.PORT || 8000;
 if (!process.env.VERCEL) {

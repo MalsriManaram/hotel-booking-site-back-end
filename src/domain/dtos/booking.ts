@@ -18,8 +18,8 @@ export const CreateBookingDTO = z.object({
   specialRequests: z.string().max(1000).optional().default(""),
   promoCode: z.string().max(40).optional().default(""),
   paymentMethod: z
-    .enum(["whatsapp", "pay_at_hotel", "payhere_sandbox"])
+    .enum(["bank_transfer"])
     .optional()
-    .default("whatsapp"),
+    .default("bank_transfer"),
   payment: z.coerce.number().optional(),
 });

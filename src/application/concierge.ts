@@ -142,7 +142,7 @@ export const conciergeChat = async (
     ) {
       res.status(200).json({
         reply:
-          "StayLux connects you directly to each hotel's WhatsApp reservations desk or lets you Pay at Property — no upfront credit card required. Your room dates are reserved with an `SLX-...` reference, and each property displays its exact cancellation window on its hotel page.",
+          "StayLux uses Bank Transfer Only through our verified StayLux Admin account (no pay-at-hotel). Submitting a booking holds your room for 12 hours with an `SLX-...` reference—send your transfer slip via StayLux Admin WhatsApp, Email, or My Bookings, and our team manually verifies and sends your official confirmation email. Paid bookings can be canceled for a bank refund up to 7 days before arrival.",
         provider: "local-fast-path",
         recommendedHotels: [],
       });

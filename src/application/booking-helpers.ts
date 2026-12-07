@@ -1,5 +1,6 @@
 import Booking from "../infrastructure/schemas/Booking";
 import Offer from "../infrastructure/schemas/Offer";
+import SiteContent from "../infrastructure/schemas/SiteContent";
 import { escapeHtml, getMailTransporter } from "./contact";
 import { ensureDefaultOffers } from "./offer";
 
@@ -8,6 +9,7 @@ export const FALLBACK_WHATSAPP_NUMBER = (
 ).replace(/[^0-9]/g, "");
 
 export const VALID_BOOKING_STATUSES = [
+  "Pending_Payment",
   "Pending_Confirmation",
   "Confirmed",
   "Checked_In",
@@ -15,14 +17,46 @@ export const VALID_BOOKING_STATUSES = [
   "Completed",
   "Canceled",
   "No_Show",
+  "Expired",
 ] as const;
 
 export const VALID_PAYMENT_STATUSES = [
-  "Pending_WhatsApp",
-  "Pay_At_Hotel",
+  "Awaiting_Bank_Transfer",
+  "Proof_Submitted",
   "Paid",
   "Refunded",
+  "Expired",
+  "Pending_WhatsApp",
+  "Pay_At_Hotel",
 ] as const;
+
+export async function getAdminContactChannels(): Promise<{
+  adminWhatsappDigits: string;
+  adminWhatsappDisplay: string;
+  adminEmail: string;
+}> {
+  let doc: any = null;
+  try {
+    doc = await SiteContent.findOne({ key: "main" })
+      .select("contact.whatsappNumber contact.email")
+      .lean();
+  } catch {
+    // Fallback to env vars
+  }
+  const rawWa =
+    doc?.contact?.whatsappNumber || process.env.WHATSAPP_STORE_NUMBER || "";
+  const adminWhatsappDigits = String(rawWa).replace(/[^0-9]/g, "");
+  const adminEmail =
+    doc?.contact?.email ||
+    process.env.SUPPORT_EMAIL ||
+    process.env.EMAIL_USER ||
+    "support@staylux.com";
+  return {
+    adminWhatsappDigits,
+    adminWhatsappDisplay: rawWa,
+    adminEmail,
+  };
+}
 
 export async function evaluatePromoCode(
   codeRaw: string,
@@ -156,8 +190,12 @@ export function generateBookingRef(): string {
   return `SLX-${ym}-${rand}`;
 }
 
-export function buildWhatsAppOrderLink(params: {
-  targetWhatsappNumber: string;
+/**
+ * Builds a WhatsApp link routed STRICTLY to StayLux Admin (never to the hotel partner)
+ * so guests can send their bank transfer proof for manual verification.
+ */
+export function buildAdminPaymentProofWhatsAppLink(params: {
+  adminWhatsappDigits: string;
   bookingRef: string;
   hotelName: string;
   hotelLocation: string;
@@ -165,48 +203,106 @@ export function buildWhatsAppOrderLink(params: {
   roomsCount: number;
   firstName: string;
   lastName: string;
-  phone: string;
   arrivalDate: Date;
   departureDate: Date;
   nights: number;
-  adults: number;
-  children: number;
   totalPrice: number;
   discountAmount: number;
   promoCode?: string;
-  specialRequests?: string;
 }): string {
-  const cleanDigits = (params.targetWhatsappNumber || "").replace(/[^0-9]/g, "");
-  const destNumber =
-    cleanDigits.length >= 7 ? cleanDigits : FALLBACK_WHATSAPP_NUMBER;
-
-  if (destNumber.length < 7) {
-    return "";
-  }
+  const cleanDigits = (params.adminWhatsappDigits || "").replace(/[^0-9]/g, "");
+  if (cleanDigits.length < 7) return "";
 
   const lines = [
-    `🏨 *StayLux Direct Hotel Reservation*`,
+    `🏦 *StayLux Bank Transfer Payment Confirmation*`,
     `🔖 *Booking Ref:* ${params.bookingRef}`,
-    `📍 *Property:* ${params.hotelName} (${params.hotelLocation})`,
+    `🏨 *Property:* ${params.hotelName} (${params.hotelLocation})`,
     `🛏️ *Room:* ${params.roomsCount} × ${params.roomName}`,
-    `📅 *Check-in:* ${params.arrivalDate.toISOString().slice(0, 10)}`,
-    `📅 *Check-out:* ${params.departureDate.toISOString().slice(0, 10)} (${params.nights} night${params.nights > 1 ? "s" : ""})`,
-    `👥 *Guests:* ${params.adults} Adult(s), ${params.children} Child(ren)`,
-    `👤 *Guest:* ${params.firstName} ${params.lastName} (${params.phone})`,
+    `📅 *Dates:* ${params.arrivalDate.toISOString().slice(0, 10)} → ${params.departureDate
+      .toISOString()
+      .slice(0, 10)} (${params.nights} night${params.nights > 1 ? "s" : ""})`,
+    `👤 *Guest:* ${params.firstName} ${params.lastName}`,
     params.discountAmount > 0
       ? `🎁 *Promo (${params.promoCode}):* -$${params.discountAmount}`
       : "",
-    `💳 *Total Payable:* $${params.totalPrice} USD`,
-    params.specialRequests
-      ? `📝 *Special Requests:* ${params.specialRequests}`
-      : "",
+    `💳 *Amount Transferred:* $${params.totalPrice} USD`,
     ``,
-    `Hello ${params.hotelName} Reservations Team! I reserved via StayLux — please confirm my booking and share check-in / payment instructions.`,
+    `Hello StayLux Admin! I have completed the bank transfer for booking ${params.bookingRef}. Here is my payment slip/reference for manual confirmation.`,
   ].filter(Boolean);
 
-  return `https://wa.me/${destNumber}?text=${encodeURIComponent(
+  return `https://wa.me/${cleanDigits}?text=${encodeURIComponent(
     lines.join("\n")
   )}`;
+}
+
+/**
+ * Builds a 1-click WhatsApp confirmation message for Admin to send to the Guest
+ * after manually verifying their bank transfer.
+ */
+export function buildAdminGuestConfirmationWhatsAppLink(params: {
+  guestPhone: string;
+  bookingRef: string;
+  hotelName: string;
+  hotelLocation: string;
+  roomName: string;
+  roomsCount: number;
+  firstName: string;
+  arrivalDate: Date;
+  departureDate: Date;
+  totalPrice: number;
+}): string {
+  const cleanDigits = (params.guestPhone || "").replace(/[^0-9]/g, "");
+  if (cleanDigits.length < 7) return "";
+
+  const lines = [
+    `✅ *StayLux Booking Confirmed!*`,
+    `Hello ${params.firstName}, we have verified your bank transfer and confirmed your reservation:`,
+    ``,
+    `🔖 *Booking Ref:* ${params.bookingRef}`,
+    `🏨 *Property:* ${params.hotelName} (${params.hotelLocation})`,
+    `🛏️ *Room:* ${params.roomsCount} × ${params.roomName}`,
+    `📅 *Check-in:* ${params.arrivalDate.toISOString().slice(0, 10)}`,
+    `📅 *Check-out:* ${params.departureDate.toISOString().slice(0, 10)}`,
+    `💳 *Paid:* $${params.totalPrice} USD (Bank Transfer Verified)`,
+    ``,
+    `Your official confirmation email & printable voucher are now ready in your StayLux account. Reply here anytime if you need assistance!`,
+  ];
+
+  return `https://wa.me/${cleanDigits}?text=${encodeURIComponent(
+    lines.join("\n")
+  )}`;
+}
+
+export function computePayoutSchedule(
+  arrivalDate: Date,
+  settings: {
+    freeCancellationDays: number;
+    payoutReleaseRule: "after_cancel_cutoff" | "after_checkin";
+    payoutGraceDays: number;
+  }
+): { payoutReleaseDate: Date; payoutDueDate: Date; initialPayoutStatus: "Escrow_Held" | "Payable" } {
+  const arrival = new Date(arrivalDate);
+  const release = new Date(arrival);
+
+  if (settings.payoutReleaseRule === "after_checkin") {
+    release.setDate(release.getDate() + 1);
+  } else {
+    // Release 1 day after the guest's free cancellation cutoff closes
+    const offsetDays = Math.max(0, Number(settings.freeCancellationDays ?? 7) - 1);
+    release.setDate(release.getDate() - offsetDays);
+  }
+
+  const due = new Date(release);
+  due.setDate(due.getDate() + Math.max(1, Number(settings.payoutGraceDays ?? 3)));
+
+  const now = new Date();
+  const initialPayoutStatus = release <= now ? "Payable" : "Escrow_Held";
+
+  return {
+    payoutReleaseDate: release,
+    payoutDueDate: due,
+    initialPayoutStatus,
+  };
 }
 
 export async function sendBookingEmail(opts: {
@@ -220,7 +316,9 @@ export async function sendBookingEmail(opts: {
   arrivalDate: Date;
   departureDate: Date;
   totalPrice: string | number;
+  priceLabel?: string;
   whatsappUrl?: string;
+  whatsappLabel?: string;
   statusLabel: string;
   extraNote?: string;
 }) {
@@ -239,11 +337,11 @@ export async function sendBookingEmail(opts: {
       </div>
       <div style="padding:24px 28px;color:#111827;line-height:1.6;">
         <p style="margin:0 0 12px;"><strong>Reference:</strong> ${escapeHtml(opts.bookingRef)}</p>
-        <p style="margin:0 0 8px;"><strong>Hotel:</strong> ${escapeHtml(opts.hotelName)}</p>
+        <p style="margin:0 0 8px;"><strong>Property:</strong> ${escapeHtml(opts.hotelName)}</p>
         <p style="margin:0 0 8px;"><strong>Room:</strong> ${escapeHtml(qtyPrefix + opts.roomName)}</p>
         <p style="margin:0 0 8px;"><strong>Check-in:</strong> ${opts.arrivalDate.toDateString()}</p>
         <p style="margin:0 0 8px;"><strong>Check-out:</strong> ${opts.departureDate.toDateString()}</p>
-        <p style="margin:0 0 8px;"><strong>Total:</strong> $${escapeHtml(String(opts.totalPrice))} USD</p>
+        <p style="margin:0 0 8px;"><strong>${escapeHtml(opts.priceLabel || "Total")}:</strong> $${escapeHtml(String(opts.totalPrice))} USD</p>
         <p style="margin:0 0 12px;"><strong>Status:</strong> ${escapeHtml(opts.statusLabel)}</p>
         ${
           opts.extraNote
@@ -252,7 +350,7 @@ export async function sendBookingEmail(opts: {
         }
         ${
           opts.whatsappUrl
-            ? `<a href="${opts.whatsappUrl}" style="display:inline-block;background:#16a34a;color:#ffffff;text-decoration:none;padding:12px 20px;border-radius:8px;font-weight:600;">Chat Directly with ${escapeHtml(opts.hotelName)} on WhatsApp</a>`
+            ? `<a href="${opts.whatsappUrl}" style="display:inline-block;background:#16a34a;color:#ffffff;text-decoration:none;padding:12px 20px;border-radius:8px;font-weight:600;">${escapeHtml(opts.whatsappLabel || "Contact StayLux Support on WhatsApp")}</a>`
             : ""
         }
       </div>
@@ -271,35 +369,125 @@ export async function sendBookingEmail(opts: {
 }
 
 export function syncCommissionStatusForBooking(booking: any) {
-  if (booking.commissionStatus === "Paid") return;
+  if (booking.commissionStatus !== "Paid") {
+    if (["Canceled", "No_Show", "Expired"].includes(booking.status)) {
+      booking.commissionStatus = "Waived";
+    } else if (
+      ["Confirmed", "Checked_In", "Completed", "Ongoing"].includes(booking.status)
+    ) {
+      booking.commissionStatus = "Due";
+    } else {
+      booking.commissionStatus = "Pending";
+    }
+  }
 
-  if (booking.status === "Canceled" || booking.status === "No_Show") {
-    booking.commissionStatus = "Waived";
-  } else if (
-    ["Confirmed", "Checked_In", "Completed", "Ongoing"].includes(booking.status)
-  ) {
-    booking.commissionStatus = "Due";
-  } else {
-    booking.commissionStatus = "Pending";
+  if (booking.payoutStatus !== "Paid_To_Hotel") {
+    if (["Canceled", "No_Show", "Expired"].includes(booking.status)) {
+      booking.payoutStatus = "Voided";
+    }
   }
 }
 
-export async function syncCompletedStatuses(filter: Record<string, any>) {
+/**
+ * Synchronizes booking lifecycle transitions cleanly without external cron:
+ * 1. Expires unpaid 12h bank transfer holds (releasing held rooms automatically)
+ * 2. Marks past active stays Completed
+ * 3. Promotes Escrow_Held -> Payable once payoutReleaseDate passes
+ * 4. Flags Payable -> Overdue once payoutDueDate passes
+ */
+export async function syncBookingLifecycleStatuses(
+  filter: Record<string, any>
+) {
   const now = new Date();
-  await Booking.updateMany(
-    {
-      ...filter,
-      status: { $in: ["Ongoing", "Confirmed", "Checked_In"] },
-      departureDate: { $lt: now },
-    },
-    { $set: { status: "Completed" } }
-  );
-  await Booking.updateMany(
-    {
-      ...filter,
-      status: "Completed",
-      commissionStatus: "Pending",
-    },
-    { $set: { commissionStatus: "Due" } }
-  );
+
+  await Promise.all([
+    Booking.updateMany(
+      {
+        ...filter,
+        status: { $in: ["Pending_Payment", "Pending_Confirmation"] },
+        paymentStatus: { $in: ["Awaiting_Bank_Transfer", "Pending_WhatsApp"] },
+        paymentExpiresAt: { $ne: null, $lt: now },
+      },
+      {
+        $set: {
+          status: "Expired",
+          paymentStatus: "Expired",
+          payoutStatus: "Voided",
+          commissionStatus: "Waived",
+          canceledBy: "system",
+          cancellationReason: "Unpaid bank transfer hold expired automatically",
+        },
+      }
+    ),
+    Booking.updateMany(
+      {
+        ...filter,
+        status: { $in: ["Ongoing", "Confirmed", "Checked_In"] },
+        departureDate: { $lt: now },
+      },
+      { $set: { status: "Completed" } }
+    ),
+    Booking.updateMany(
+      {
+        ...filter,
+        payoutStatus: "Escrow_Held",
+        payoutReleaseDate: { $ne: null, $lte: now },
+      },
+      { $set: { payoutStatus: "Payable" } }
+    ),
+    Booking.updateMany(
+      {
+        ...filter,
+        payoutStatus: "Payable",
+        payoutDueDate: { $ne: null, $lt: now },
+      },
+      { $set: { payoutStatus: "Overdue" } }
+    ),
+  ]);
+}
+
+// Legacy alias kept for any existing imports
+export const syncCompletedStatuses = syncBookingLifecycleStatuses;
+
+/**
+ * Strips all direct guest contact details & payment proof images before
+ * returning booking records to Hotel Partners (Admin-mediated privacy wall).
+ */
+export function sanitizeBookingForPartner(doc: any) {
+  const b = typeof doc?.toObject === "function" ? doc.toObject() : { ...doc };
+  return {
+    _id: b._id,
+    bookingRef: b.bookingRef,
+    hotelId: b.hotelId,
+    guestName: `${b.firstName || ""} ${b.lastName || ""}`.trim() || "StayLux Guest",
+    arrivalDate: b.arrivalDate,
+    departureDate: b.departureDate,
+    roomType: b.roomType,
+    roomKey: b.roomKey,
+    roomName: b.roomName,
+    roomsCount: b.roomsCount || 1,
+    adults: b.adults,
+    children: b.children,
+    specialRequests: b.specialRequests || "",
+    promoCode: b.promoCode || "",
+    subtotalAmount: b.subtotalAmount,
+    discountAmount: b.discountAmount,
+    finalAmount: b.finalAmount ?? Number(b.payment || 0),
+    commissionRate: b.commissionRate,
+    commissionAmount: b.commissionAmount,
+    hotelNetAmount: b.hotelNetAmount,
+    status: b.status,
+    paymentStatus: b.paymentStatus,
+    adminConfirmed: Boolean(b.adminConfirmed),
+    payoutStatus: b.payoutStatus || "Pending_Payment",
+    payoutReleaseDate: b.payoutReleaseDate || null,
+    payoutDueDate: b.payoutDueDate || null,
+    payoutPaidAt: b.payoutPaidAt || null,
+    payoutReference: b.payoutReference || "",
+    payoutReminderCount: b.payoutReminderCount || 0,
+    lastPayoutReminderAt: b.lastPayoutReminderAt || null,
+    canceledBy: b.canceledBy || null,
+    cancellationReason: b.cancellationReason || "",
+    createdAt: b.createdAt,
+  };
 }

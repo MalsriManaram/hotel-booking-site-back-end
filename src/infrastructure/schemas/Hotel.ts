@@ -182,6 +182,14 @@ const hotelSchema = new mongoose.Schema(
       default: "",
       trim: true,
     },
+    // Partner payout bank details (strictly Admin & owning Partner only; never returned publicly)
+    payoutBankDetails: {
+      bankName: { type: String, default: "", trim: true },
+      branchName: { type: String, default: "", trim: true },
+      accountName: { type: String, default: "", trim: true },
+      accountNumber: { type: String, default: "", trim: true },
+      swiftCode: { type: String, default: "", trim: true },
+    },
     approvalStatus: {
       type: String,
       enum: ["pending", "approved", "rejected", "suspended"],
@@ -315,8 +323,15 @@ export function inferSmartTags(hotel: {
   return tags.slice(0, 3);
 }
 
-export function normalizeHotelDoc(doc: any) {
+export function normalizeHotelDoc(
+  doc: any,
+  options?: { includePrivateContact?: boolean } | number
+) {
   if (!doc) return null;
+  const includePrivate =
+    typeof options === "object" && options !== null
+      ? Boolean(options.includePrivateContact)
+      : false;
   const obj = typeof doc.toObject === "function" ? doc.toObject() : { ...doc };
   const basePrice = Number(obj.price) || 100;
 
@@ -338,10 +353,27 @@ export function normalizeHotelDoc(doc: any) {
     : [];
   if (!obj.approvalStatus) obj.approvalStatus = "approved";
   if (obj.isListed === undefined) obj.isListed = true;
-  if (obj.whatsappNumber === undefined) obj.whatsappNumber = "";
-  if (obj.contactEmail === undefined) obj.contactEmail = "";
-  if (obj.contactPhone === undefined) obj.contactPhone = "";
-  if (obj.commissionRate === undefined) obj.commissionRate = null;
+
+  if (includePrivate) {
+    if (obj.whatsappNumber === undefined) obj.whatsappNumber = "";
+    if (obj.contactEmail === undefined) obj.contactEmail = "";
+    if (obj.contactPhone === undefined) obj.contactPhone = "";
+    if (obj.commissionRate === undefined) obj.commissionRate = null;
+    obj.payoutBankDetails = {
+      bankName: obj.payoutBankDetails?.bankName || "",
+      branchName: obj.payoutBankDetails?.branchName || "",
+      accountName: obj.payoutBankDetails?.accountName || "",
+      accountNumber: obj.payoutBankDetails?.accountNumber || "",
+      swiftCode: obj.payoutBankDetails?.swiftCode || "",
+    };
+  } else {
+    // Admin-mediated privacy wall: strip direct hotel contact & payout details from public guest APIs
+    delete obj.whatsappNumber;
+    delete obj.contactEmail;
+    delete obj.contactPhone;
+    delete obj.payoutBankDetails;
+    delete obj.commissionRate;
+  }
   return obj;
 }
 

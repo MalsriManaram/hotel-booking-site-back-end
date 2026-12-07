@@ -11,6 +11,7 @@ import ValidationError from "../domain/errors/validation-error";
 import ForbiddenError from "../domain/errors/forbidden-error";
 import { CreateHotelDTO, UpdateHotelDTO } from "../domain/dtos/hotel";
 import { removeHotelVector, upsertHotelVector } from "./embedding";
+import { syncBookingLifecycleStatuses } from "./booking-helpers";
 import logger from "../infrastructure/logger";
 
 export const getPartnerHotels = async (
@@ -21,7 +22,9 @@ export const getPartnerHotels = async (
   try {
     const userId = (req as any)?.auth?.userId;
     const hotels = await Hotel.find({ ownerId: userId }).sort({ createdAt: -1 });
-    res.status(200).json(hotels.map(normalizeHotelDoc));
+    res
+      .status(200)
+      .json(hotels.map((h) => normalizeHotelDoc(h, { includePrivateContact: true })));
   } catch (error) {
     next(error);
   }
@@ -42,11 +45,6 @@ export const createPartnerHotel = async (
     }
 
     const data = parsed.data;
-    if (!data.whatsappNumber || data.whatsappNumber.replace(/[^0-9]/g, "").length < 7) {
-      throw new ValidationError(
-        "A valid hotel WhatsApp number (with country code) is required"
-      );
-    }
 
     const roomTypes = normalizeRoomTypes(
       data.roomTypes && data.roomTypes.length > 0
@@ -82,15 +80,18 @@ export const createPartnerHotel = async (
       coordinates: data.coordinates ?? undefined,
       tags,
       ownerId: userId,
-      whatsappNumber: data.whatsappNumber.replace(/[^0-9+]/g, ""),
+      whatsappNumber: (data.whatsappNumber || "").replace(/[^0-9+]/g, ""),
       contactEmail: data.contactEmail || "",
       contactPhone: data.contactPhone || "",
+      payoutBankDetails: data.payoutBankDetails,
       approvalStatus: "pending",
       isListed: true,
       commissionRate: null,
     });
 
-    res.status(201).json(normalizeHotelDoc(created));
+    res
+      .status(201)
+      .json(normalizeHotelDoc(created, { includePrivateContact: true }));
   } catch (error) {
     next(error);
   }
@@ -164,7 +165,9 @@ export const updatePartnerHotel = async (
       );
     }
 
-    res.status(200).json(normalizeHotelDoc(updated));
+    res
+      .status(200)
+      .json(normalizeHotelDoc(updated, { includePrivateContact: true }));
   } catch (error) {
     next(error);
   }
@@ -219,7 +222,9 @@ export const togglePartnerHotelListing = async (
         : !existing.isListed;
     await existing.save();
 
-    res.status(200).json(normalizeHotelDoc(existing));
+    res
+      .status(200)
+      .json(normalizeHotelDoc(existing, { includePrivateContact: true }));
   } catch (error) {
     next(error);
   }
@@ -240,10 +245,18 @@ export const getPartnerDashboardStats = async (
         ? await Booking.find({ hotelId: { $in: hotelIds } })
         : [];
 
+    if (bookings.length > 0) {
+      await syncBookingLifecycleStatuses(bookings);
+    }
+
     const now = new Date();
     let grossRevenue = 0;
-    let totalCommissionDue = 0;
-    let totalCommissionPaid = 0;
+    let netEarnings = 0;
+    let totalCommissionDeducted = 0;
+    let payoutEscrow = 0;
+    let payoutPayable = 0;
+    let payoutOverdue = 0;
+    let payoutPaid = 0;
     let pendingConfirmCount = 0;
     let activeBookingsCount = 0;
     let completedCount = 0;
@@ -252,29 +265,56 @@ export const getPartnerDashboardStats = async (
     for (const b of bookings as any[]) {
       const amount = Number(b.finalAmount ?? b.payment) || 0;
       const commAmount = Number(b.commissionAmount) || 0;
-      if (b.status === "Canceled" || b.status === "No_Show") {
+      const net =
+        typeof b.hotelNetAmount === "number" && b.hotelNetAmount >= 0
+          ? Number(b.hotelNetAmount)
+          : Math.max(0, amount - commAmount);
+
+      if (
+        b.status === "Canceled" ||
+        b.status === "No_Show" ||
+        b.status === "Expired"
+      ) {
         canceledCount += 1;
+        continue;
+      }
+
+      const isAwaitingVerification =
+        b.status === "Pending_Payment" ||
+        b.status === "Pending_Confirmation" ||
+        b.paymentStatus === "Awaiting_Bank_Transfer" ||
+        b.paymentStatus === "Proof_Submitted" ||
+        b.paymentStatus === "Pending_WhatsApp";
+
+      if (isAwaitingVerification) {
+        pendingConfirmCount += 1;
+        activeBookingsCount += 1;
+        continue;
+      }
+
+      grossRevenue += amount;
+      netEarnings += net;
+      totalCommissionDeducted += commAmount;
+
+      const pStatus = b.payoutStatus || "Escrow_Held";
+      if (pStatus === "Paid_To_Hotel") {
+        payoutPaid += net;
+      } else if (pStatus === "Overdue") {
+        payoutOverdue += net;
+        payoutPayable += net;
+      } else if (pStatus === "Payable") {
+        payoutPayable += net;
+      } else if (pStatus === "Escrow_Held") {
+        payoutEscrow += net;
+      }
+
+      if (
+        b.status === "Completed" ||
+        (b.departureDate && new Date(b.departureDate) < now)
+      ) {
+        completedCount += 1;
       } else {
-        grossRevenue += amount;
-        if (b.commissionStatus === "Paid") {
-          totalCommissionPaid += commAmount;
-        } else if (b.commissionStatus === "Due") {
-          totalCommissionDue += commAmount;
-        }
-        if (
-          b.status === "Completed" ||
-          (b.departureDate && new Date(b.departureDate) < now)
-        ) {
-          completedCount += 1;
-        } else {
-          activeBookingsCount += 1;
-        }
-        if (
-          b.status === "Pending_Confirmation" ||
-          b.paymentStatus === "Pending_WhatsApp"
-        ) {
-          pendingConfirmCount += 1;
-        }
+        activeBookingsCount += 1;
       }
     }
 
@@ -288,18 +328,23 @@ export const getPartnerDashboardStats = async (
       0
     );
 
+    const round2 = (n: number) => Math.round(n * 100) / 100;
+
     res.status(200).json({
       hotelsCount: myHotels.length,
       approvedHotelsCount: myHotels.filter((h) => h.approvalStatus === "approved").length,
       pendingHotelsCount: myHotels.filter((h) => h.approvalStatus === "pending").length,
       totalRooms,
       totalBookings: bookings.length,
-      grossRevenue: Math.round(grossRevenue * 100) / 100,
-      netEarnings:
-        Math.round((grossRevenue - totalCommissionDue - totalCommissionPaid) * 100) /
-        100,
-      commissionDue: Math.round(totalCommissionDue * 100) / 100,
-      commissionPaid: Math.round(totalCommissionPaid * 100) / 100,
+      grossRevenue: round2(grossRevenue),
+      netEarnings: round2(netEarnings),
+      commissionDeducted: round2(totalCommissionDeducted),
+      commissionDue: round2(payoutPayable),
+      commissionPaid: round2(payoutPaid),
+      payoutEscrow: round2(payoutEscrow),
+      payoutPayable: round2(payoutPayable),
+      payoutOverdue: round2(payoutOverdue),
+      payoutPaid: round2(payoutPaid),
       pendingConfirmCount,
       activeBookingsCount,
       completedCount,

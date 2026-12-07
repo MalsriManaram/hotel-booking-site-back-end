@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from "express";
 import Booking from "../infrastructure/schemas/Booking";
 import Hotel from "../infrastructure/schemas/Hotel";
 import {
+  getCachedPlatformSettings,
   getPlatformSettings,
   invalidatePlatformSettingsCache,
   PlatformAiMode,
@@ -11,8 +12,14 @@ import {
   isGeminiConfigured,
   resolveEffectiveAiConfig,
 } from "./gemini";
+import {
+  getAdminContactChannels,
+  sendBookingEmail,
+  syncBookingLifecycleStatuses,
+} from "./booking-helpers";
 import NotFoundError from "../domain/errors/not-found-error";
 import ValidationError from "../domain/errors/validation-error";
+import ForbiddenError from "../domain/errors/forbidden-error";
 
 function round2(n: number) {
   return Math.round((Number(n) || 0) * 100) / 100;
@@ -25,24 +32,59 @@ function getBookingFinancials(b: any, fallbackRate: number) {
       ? Number(b.commissionRate)
       : fallbackRate;
   const commAmt =
-    b.commissionAmount !== undefined && b.commissionAmount !== null && b.commissionAmount > 0
+    b.commissionAmount !== undefined &&
+    b.commissionAmount !== null &&
+    b.commissionAmount > 0
       ? Number(b.commissionAmount)
       : round2((finalAmt * rate) / 100);
   const netAmt =
-    b.hotelNetAmount !== undefined && b.hotelNetAmount !== null && b.hotelNetAmount > 0
+    b.hotelNetAmount !== undefined &&
+    b.hotelNetAmount !== null &&
+    b.hotelNetAmount > 0
       ? Number(b.hotelNetAmount)
       : round2(Math.max(0, finalAmt - commAmt));
 
-  let commStatus: string = b.commissionStatus || "Pending";
-  if (!b.commissionStatus) {
-    if (b.status === "Canceled" || b.status === "No_Show") commStatus = "Waived";
-    else if (["Confirmed", "Checked_In", "Ongoing", "Completed"].includes(b.status))
-      commStatus = "Due";
-    else commStatus = "Pending";
+  let payoutStatus: string = b.payoutStatus || "";
+  if (!payoutStatus) {
+    if (["Canceled", "No_Show", "Expired"].includes(b.status)) {
+      payoutStatus = "Voided";
+    } else if (b.commissionStatus === "Paid") {
+      payoutStatus = "Paid_To_Hotel";
+    } else if (
+      ["Confirmed", "Checked_In", "Ongoing", "Completed"].includes(b.status)
+    ) {
+      payoutStatus = "Payable";
+    } else {
+      payoutStatus = "Pending_Payment";
+    }
   }
 
-  return { finalAmt, rate, commAmt, netAmt, commStatus };
+  return { finalAmt, rate, commAmt, netAmt, payoutStatus };
 }
+
+export const getPublicBankDetails = async (
+  _req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const [settings, adminChannels] = await Promise.all([
+      getCachedPlatformSettings(),
+      getAdminContactChannels(),
+    ]);
+    res.status(200).json({
+      bankDetails: settings.bankDetails,
+      paymentHoldHours: settings.paymentHoldHours,
+      freeCancellationDays: settings.freeCancellationDays,
+      payoutReleaseRule: settings.payoutReleaseRule,
+      payoutGraceDays: settings.payoutGraceDays,
+      adminWhatsappDigits: adminChannels.adminWhatsappDigits,
+      adminSupportEmail: adminChannels.adminEmail,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
 
 export const getPartnerFinanceSummary = async (
   req: Request,
@@ -52,25 +94,36 @@ export const getPartnerFinanceSummary = async (
   try {
     const userId = (req as any)?.auth?.userId;
     const [settings, hotels] = await Promise.all([
-      getPlatformSettings(),
+      getCachedPlatformSettings(),
       Hotel.find({ ownerId: userId }).sort({ createdAt: -1 }),
     ]);
 
     const defaultRate = Number(settings.defaultCommissionRate ?? 10);
     const hotelIds = hotels.map((h) => h._id);
+
+    if (hotelIds.length > 0) {
+      await syncBookingLifecycleStatuses({ hotelId: { $in: hotelIds } });
+    }
+
     const bookings =
       hotelIds.length > 0
         ? await Booking.find({ hotelId: { $in: hotelIds } })
-            .populate({ path: "hotelId", model: "Hotel", select: "name location commissionRate" })
+            .populate({
+              path: "hotelId",
+              model: "Hotel",
+              select: "name location commissionRate payoutBankDetails",
+            })
             .sort({ createdAt: -1 })
         : [];
 
     let grossRevenue = 0;
-    let commissionPending = 0;
-    let commissionDue = 0;
-    let commissionPaid = 0;
-    let commissionWaived = 0;
     let netHotelEarnings = 0;
+    let totalCommissionDeducted = 0;
+    let payoutEscrowHeld = 0;
+    let payoutPayable = 0;
+    let payoutOverdue = 0;
+    let payoutPaidToHotel = 0;
+    let payoutVoided = 0;
 
     const byHotel = new Map<string, any>();
     for (const h of hotels) {
@@ -83,41 +136,53 @@ export const getPartnerFinanceSummary = async (
             ? Number(h.commissionRate)
             : defaultRate,
         isCustomRate: h.commissionRate !== null && h.commissionRate !== undefined,
+        payoutBankDetails: (h as any).payoutBankDetails || {},
         bookingsCount: 0,
         grossRevenue: 0,
-        commissionDue: 0,
-        commissionPaid: 0,
+        commissionDeducted: 0,
         netEarnings: 0,
+        payoutEscrowHeld: 0,
+        payoutPayable: 0,
+        payoutOverdue: 0,
+        payoutPaid: 0,
       });
     }
 
     const ledger = bookings.map((b: any) => {
       const hId = String(b.hotelId?._id || b.hotelId);
-      const { finalAmt, rate, commAmt, netAmt, commStatus } = getBookingFinancials(
-        b,
-        defaultRate
-      );
+      const { finalAmt, rate, commAmt, netAmt, payoutStatus } =
+        getBookingFinancials(b, defaultRate);
       const row = byHotel.get(hId);
 
-      if (b.status !== "Canceled" && b.status !== "No_Show") {
+      const isActiveBooking = !["Canceled", "No_Show", "Expired"].includes(
+        b.status
+      );
+      if (isActiveBooking) {
         grossRevenue += finalAmt;
+        totalCommissionDeducted += commAmt;
         netHotelEarnings += netAmt;
         if (row) {
           row.bookingsCount += 1;
           row.grossRevenue = round2(row.grossRevenue + finalAmt);
+          row.commissionDeducted = round2(row.commissionDeducted + commAmt);
           row.netEarnings = round2(row.netEarnings + netAmt);
         }
       }
 
-      if (commStatus === "Pending") commissionPending += commAmt;
-      else if (commStatus === "Due") {
-        commissionDue += commAmt;
-        if (row) row.commissionDue = round2(row.commissionDue + commAmt);
-      } else if (commStatus === "Paid") {
-        commissionPaid += commAmt;
-        if (row) row.commissionPaid = round2(row.commissionPaid + commAmt);
-      } else if (commStatus === "Waived") {
-        commissionWaived += commAmt;
+      if (payoutStatus === "Escrow_Held") {
+        payoutEscrowHeld += netAmt;
+        if (row) row.payoutEscrowHeld = round2(row.payoutEscrowHeld + netAmt);
+      } else if (payoutStatus === "Payable") {
+        payoutPayable += netAmt;
+        if (row) row.payoutPayable = round2(row.payoutPayable + netAmt);
+      } else if (payoutStatus === "Overdue") {
+        payoutOverdue += netAmt;
+        if (row) row.payoutOverdue = round2(row.payoutOverdue + netAmt);
+      } else if (payoutStatus === "Paid_To_Hotel") {
+        payoutPaidToHotel += netAmt;
+        if (row) row.payoutPaid = round2(row.payoutPaid + netAmt);
+      } else if (payoutStatus === "Voided") {
+        payoutVoided += netAmt;
       }
 
       return {
@@ -131,31 +196,119 @@ export const getPartnerFinanceSummary = async (
         departureDate: b.departureDate,
         status: b.status,
         paymentStatus: b.paymentStatus,
-        promoCode: b.promoCode || "",
-        discountAmount: Number(b.discountAmount) || 0,
         finalAmount: finalAmt,
         commissionRate: rate,
         commissionAmount: commAmt,
         hotelNetAmount: netAmt,
-        commissionStatus: commStatus,
-        commissionPaidAt: b.commissionPaidAt,
-        settlementReference: b.settlementReference || "",
+        payoutStatus,
+        payoutReleaseDate: b.payoutReleaseDate || null,
+        payoutDueDate: b.payoutDueDate || null,
+        payoutPaidAt: b.payoutPaidAt || null,
+        payoutReference: b.payoutReference || "",
+        payoutReminderCount: b.payoutReminderCount || 0,
+        lastPayoutReminderAt: b.lastPayoutReminderAt || null,
         createdAt: b.createdAt,
       };
     });
 
     res.status(200).json({
       defaultCommissionRate: defaultRate,
+      payoutPolicy: {
+        freeCancellationDays: settings.freeCancellationDays,
+        payoutReleaseRule: settings.payoutReleaseRule,
+        payoutGraceDays: settings.payoutGraceDays,
+      },
       totals: {
         grossRevenue: round2(grossRevenue),
+        totalCommissionDeducted: round2(totalCommissionDeducted),
         netHotelEarnings: round2(netHotelEarnings),
-        commissionPending: round2(commissionPending),
-        commissionDue: round2(commissionDue),
-        commissionPaid: round2(commissionPaid),
-        commissionWaived: round2(commissionWaived),
+        payoutEscrowHeld: round2(payoutEscrowHeld),
+        payoutPayable: round2(payoutPayable),
+        payoutOverdue: round2(payoutOverdue),
+        payoutPaidToHotel: round2(payoutPaidToHotel),
+        payoutVoided: round2(payoutVoided),
       },
       hotels: Array.from(byHotel.values()),
       ledger,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const sendPartnerPayoutReminder = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const { id } = req.params;
+    const userId = (req as any)?.auth?.userId;
+    const note = String(req.body?.note || "").trim().slice(0, 500);
+
+    const booking: any = await Booking.findById(id).populate({
+      path: "hotelId",
+      model: "Hotel",
+      select: "name ownerId payoutBankDetails",
+    });
+    if (!booking) {
+      throw new NotFoundError("Booking not found");
+    }
+    if (!booking.hotelId || booking.hotelId.ownerId !== userId) {
+      throw new ForbiddenError("You can only send payout reminders for your own properties");
+    }
+    if (!["Payable", "Overdue"].includes(booking.payoutStatus)) {
+      throw new ValidationError(
+        "Payout reminders can only be sent once a booking payout is Payable or Overdue."
+      );
+    }
+
+    // Throttle to 1 reminder per 12 hours per booking to prevent spam
+    if (
+      booking.lastPayoutReminderAt &&
+      Date.now() - new Date(booking.lastPayoutReminderAt).getTime() <
+        12 * 3_600_000
+    ) {
+      throw new ValidationError(
+        "A payout reminder was already logged within the last 12 hours."
+      );
+    }
+
+    booking.payoutReminderCount = (booking.payoutReminderCount || 0) + 1;
+    booking.lastPayoutReminderAt = new Date();
+    if (note) {
+      booking.payoutDisputeNote = note;
+    }
+    await booking.save();
+
+    const adminChannels = await getAdminContactChannels();
+    sendBookingEmail({
+      to: adminChannels.adminEmail,
+      subject: `[${booking.payoutStatus}] Hotel Payout Reminder #${booking.payoutReminderCount} — ${booking.bookingRef}`,
+      heading: "Hotel Partner Payout Escalation",
+      bookingRef: booking.bookingRef || String(booking._id),
+      hotelName: booking.hotelId?.name || "Partner Hotel",
+      roomName: booking.roomName || booking.roomType,
+      roomsCount: booking.roomsCount || 1,
+      arrivalDate: new Date(booking.arrivalDate),
+      departureDate: new Date(booking.departureDate),
+      totalPrice: booking.hotelNetAmount || 0,
+      priceLabel: "Net Payout Owed to Hotel",
+      statusLabel: `${booking.payoutStatus} (Due: ${
+        booking.payoutDueDate
+          ? new Date(booking.payoutDueDate).toDateString()
+          : "Immediately"
+      })`,
+      extraNote:
+        note ||
+        `Partner requested settlement for booking ${booking.bookingRef}. Review their bank details in StayLux Admin Finance.`,
+    }).catch(() => {});
+
+    res.status(200).json({
+      message:
+        "Payout reminder logged and sent to StayLux Admin. You can also pause new listings anytime until settled.",
+      payoutReminderCount: booking.payoutReminderCount,
+      lastPayoutReminderAt: booking.lastPayoutReminderAt,
     });
   } catch (error) {
     next(error);
@@ -168,21 +321,28 @@ export const getAdminFinanceSummary = async (
   next: NextFunction
 ) => {
   try {
+    await syncBookingLifecycleStatuses({});
     const [settings, hotels, bookings] = await Promise.all([
-      getPlatformSettings(),
+      getCachedPlatformSettings(),
       Hotel.find().sort({ createdAt: -1 }),
       Booking.find()
-        .populate({ path: "hotelId", model: "Hotel", select: "name location ownerId commissionRate" })
+        .populate({
+          path: "hotelId",
+          model: "Hotel",
+          select: "name location ownerId commissionRate payoutBankDetails contactEmail",
+        })
         .sort({ createdAt: -1 }),
     ]);
 
     const defaultRate = Number(settings.defaultCommissionRate ?? 10);
 
-    let grossVolume = 0;
-    let commissionPending = 0;
-    let commissionDue = 0;
-    let commissionCollected = 0;
-    let commissionWaived = 0;
+    let grossCollected = 0;
+    let platformCommissionRetained = 0;
+    let payoutEscrowHeld = 0;
+    let payoutPayable = 0;
+    let payoutOverdue = 0;
+    let payoutPaidToHotels = 0;
+    let pendingRefundsTotal = 0;
 
     const byHotel = new Map<string, any>();
     for (const h of hotels) {
@@ -196,41 +356,53 @@ export const getAdminFinanceSummary = async (
           h.commissionRate !== null && h.commissionRate !== undefined
             ? Number(h.commissionRate)
             : defaultRate,
+        payoutBankDetails: (h as any).payoutBankDetails || {},
         bookingsCount: 0,
-        grossVolume: 0,
-        commissionPending: 0,
-        commissionDue: 0,
-        commissionCollected: 0,
+        grossCollected: 0,
+        commissionRetained: 0,
+        payoutEscrowHeld: 0,
+        payoutPayable: 0,
+        payoutOverdue: 0,
+        payoutPaid: 0,
       });
     }
 
     const ledger = bookings.map((b: any) => {
       const hId = String(b.hotelId?._id || b.hotelId);
-      const { finalAmt, rate, commAmt, netAmt, commStatus } = getBookingFinancials(
-        b,
-        defaultRate
-      );
+      const { finalAmt, rate, commAmt, netAmt, payoutStatus } =
+        getBookingFinancials(b, defaultRate);
       const row = byHotel.get(hId);
 
-      if (b.status !== "Canceled" && b.status !== "No_Show") {
-        grossVolume += finalAmt;
+      const isPaidValid =
+        (b.paymentStatus === "Paid" || b.adminConfirmed) &&
+        !["Canceled", "No_Show", "Expired"].includes(b.status);
+
+      if (isPaidValid) {
+        grossCollected += finalAmt;
+        platformCommissionRetained += commAmt;
         if (row) {
           row.bookingsCount += 1;
-          row.grossVolume = round2(row.grossVolume + finalAmt);
+          row.grossCollected = round2(row.grossCollected + finalAmt);
+          row.commissionRetained = round2(row.commissionRetained + commAmt);
         }
       }
 
-      if (commStatus === "Pending") {
-        commissionPending += commAmt;
-        if (row) row.commissionPending = round2(row.commissionPending + commAmt);
-      } else if (commStatus === "Due") {
-        commissionDue += commAmt;
-        if (row) row.commissionDue = round2(row.commissionDue + commAmt);
-      } else if (commStatus === "Paid") {
-        commissionCollected += commAmt;
-        if (row) row.commissionCollected = round2(row.commissionCollected + commAmt);
-      } else if (commStatus === "Waived") {
-        commissionWaived += commAmt;
+      if (b.refundStatus === "Refund_Pending") {
+        pendingRefundsTotal += Number(b.refundAmount || finalAmt);
+      }
+
+      if (payoutStatus === "Escrow_Held") {
+        payoutEscrowHeld += netAmt;
+        if (row) row.payoutEscrowHeld = round2(row.payoutEscrowHeld + netAmt);
+      } else if (payoutStatus === "Payable") {
+        payoutPayable += netAmt;
+        if (row) row.payoutPayable = round2(row.payoutPayable + netAmt);
+      } else if (payoutStatus === "Overdue") {
+        payoutOverdue += netAmt;
+        if (row) row.payoutOverdue = round2(row.payoutOverdue + netAmt);
+      } else if (payoutStatus === "Paid_To_Hotel") {
+        payoutPaidToHotels += netAmt;
+        if (row) row.payoutPaid = round2(row.payoutPaid + netAmt);
       }
 
       return {
@@ -249,24 +421,38 @@ export const getAdminFinanceSummary = async (
         commissionRate: rate,
         commissionAmount: commAmt,
         hotelNetAmount: netAmt,
-        commissionStatus: commStatus,
-        commissionPaidAt: b.commissionPaidAt,
-        settlementReference: b.settlementReference || "",
+        payoutStatus,
+        payoutReleaseDate: b.payoutReleaseDate || null,
+        payoutDueDate: b.payoutDueDate || null,
+        payoutPaidAt: b.payoutPaidAt || null,
+        payoutReference: b.payoutReference || "",
+        payoutReminderCount: b.payoutReminderCount || 0,
+        lastPayoutReminderAt: b.lastPayoutReminderAt || null,
+        payoutDisputeNote: b.payoutDisputeNote || "",
+        refundStatus: b.refundStatus || "None",
+        refundAmount: Number(b.refundAmount) || 0,
         createdAt: b.createdAt,
       };
     });
 
     res.status(200).json({
       defaultCommissionRate: defaultRate,
+      bankDetails: settings.bankDetails,
+      paymentHoldHours: settings.paymentHoldHours,
+      freeCancellationDays: settings.freeCancellationDays,
+      payoutReleaseRule: settings.payoutReleaseRule,
+      payoutGraceDays: settings.payoutGraceDays,
       totals: {
-        grossVolume: round2(grossVolume),
-        commissionPending: round2(commissionPending),
-        commissionDue: round2(commissionDue),
-        commissionCollected: round2(commissionCollected),
-        commissionWaived: round2(commissionWaived),
+        grossCollected: round2(grossCollected),
+        platformCommissionRetained: round2(platformCommissionRetained),
+        payoutEscrowHeld: round2(payoutEscrowHeld),
+        payoutPayable: round2(payoutPayable),
+        payoutOverdue: round2(payoutOverdue),
+        payoutPaidToHotels: round2(payoutPaidToHotels),
+        pendingRefundsTotal: round2(pendingRefundsTotal),
       },
       hotels: Array.from(byHotel.values()),
-      ledger: ledger.slice(0, 100),
+      ledger: ledger.slice(0, 120),
     });
   } catch (error) {
     next(error);
@@ -290,10 +476,87 @@ export const updatePlatformCommissionSettings = async (
     settings.defaultCommissionRate = round2(rate);
     settings.updatedBy = (req as any)?.auth?.userId || null;
     await settings.save();
+    invalidatePlatformSettingsCache();
 
     res.status(200).json({
       message: `Platform default commission updated to ${settings.defaultCommissionRate}%`,
       settings,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const updateAdminBankAndPayoutSettings = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const settings: any = await getPlatformSettings();
+    const {
+      bankDetails,
+      paymentHoldHours,
+      freeCancellationDays,
+      payoutReleaseRule,
+      payoutGraceDays,
+    } = req.body || {};
+
+    if (bankDetails && typeof bankDetails === "object") {
+      settings.bankDetails = {
+        bankName: String(bankDetails.bankName || "").trim().slice(0, 120),
+        branchName: String(bankDetails.branchName || "").trim().slice(0, 120),
+        accountName: String(bankDetails.accountName || "").trim().slice(0, 120),
+        accountNumber: String(bankDetails.accountNumber || "").trim().slice(0, 64),
+        swiftCode: String(bankDetails.swiftCode || "").trim().slice(0, 32),
+        instructions: String(bankDetails.instructions || "").trim().slice(0, 800),
+      };
+    }
+
+    if (paymentHoldHours !== undefined) {
+      const h = Number(paymentHoldHours);
+      if (!Number.isFinite(h) || h < 1 || h > 168) {
+        throw new ValidationError("paymentHoldHours must be between 1 and 168");
+      }
+      settings.paymentHoldHours = Math.floor(h);
+    }
+
+    if (freeCancellationDays !== undefined) {
+      const d = Number(freeCancellationDays);
+      if (!Number.isFinite(d) || d < 0 || d > 60) {
+        throw new ValidationError("freeCancellationDays must be between 0 and 60");
+      }
+      settings.freeCancellationDays = Math.floor(d);
+    }
+
+    if (payoutReleaseRule !== undefined) {
+      if (!["after_cancel_cutoff", "after_checkin"].includes(payoutReleaseRule)) {
+        throw new ValidationError(
+          "payoutReleaseRule must be after_cancel_cutoff or after_checkin"
+        );
+      }
+      settings.payoutReleaseRule = payoutReleaseRule;
+    }
+
+    if (payoutGraceDays !== undefined) {
+      const g = Number(payoutGraceDays);
+      if (!Number.isFinite(g) || g < 1 || g > 30) {
+        throw new ValidationError("payoutGraceDays must be between 1 and 30");
+      }
+      settings.payoutGraceDays = Math.floor(g);
+    }
+
+    settings.updatedBy = (req as any)?.auth?.userId || null;
+    await settings.save();
+    invalidatePlatformSettingsCache();
+
+    res.status(200).json({
+      message: "Bank transfer & payout schedule settings saved",
+      bankDetails: settings.bankDetails,
+      paymentHoldHours: settings.paymentHoldHours,
+      freeCancellationDays: settings.freeCancellationDays,
+      payoutReleaseRule: settings.payoutReleaseRule,
+      payoutGraceDays: settings.payoutGraceDays,
     });
   } catch (error) {
     next(error);
@@ -319,7 +582,9 @@ export const updateHotelCommissionRate = async (
     } else {
       const rate = Number(raw);
       if (!Number.isFinite(rate) || rate < 0 || rate > 50) {
-        throw new ValidationError("Hotel commission rate must be between 0% and 50%");
+        throw new ValidationError(
+          "Hotel commission rate must be between 0% and 50%"
+        );
       }
       hotel.commissionRate = round2(rate);
     }
@@ -345,27 +610,67 @@ export const settleSingleBookingCommission = async (
 ) => {
   try {
     const { id } = req.params;
-    const {
-      commissionStatus = "Paid",
-      settlementReference = "",
-    } = req.body;
+    const payoutStatus =
+      req.body?.payoutStatus ||
+      (req.body?.commissionStatus === "Paid" ? "Paid_To_Hotel" : "Paid_To_Hotel");
+    const payoutReference = String(
+      req.body?.payoutReference ||
+        req.body?.settlementReference ||
+        `PAYOUT-${Date.now()}`
+    )
+      .trim()
+      .slice(0, 120);
 
-    if (!["Pending", "Due", "Paid", "Waived"].includes(commissionStatus)) {
-      throw new ValidationError("Invalid commissionStatus");
+    if (
+      !["Escrow_Held", "Payable", "Overdue", "Paid_To_Hotel", "Voided"].includes(
+        payoutStatus
+      )
+    ) {
+      throw new ValidationError("Invalid payoutStatus");
     }
 
-    const booking: any = await Booking.findById(id);
+    const booking: any = await Booking.findById(id).populate({
+      path: "hotelId",
+      model: "Hotel",
+      select: "name contactEmail",
+    });
     if (!booking) {
       throw new NotFoundError("Booking not found");
     }
 
-    booking.commissionStatus = commissionStatus;
-    booking.settlementReference = String(settlementReference || "");
-    booking.commissionPaidAt = commissionStatus === "Paid" ? new Date() : null;
+    booking.payoutStatus = payoutStatus;
+    if (payoutStatus === "Paid_To_Hotel") {
+      booking.payoutPaidAt = new Date();
+      booking.payoutReference = payoutReference;
+      booking.commissionStatus = "Paid";
+      booking.commissionPaidAt = new Date();
+      booking.settlementReference = payoutReference;
+    } else {
+      booking.payoutPaidAt = null;
+      booking.payoutReference = "";
+    }
     await booking.save();
 
+    if (payoutStatus === "Paid_To_Hotel" && booking.hotelId?.contactEmail) {
+      sendBookingEmail({
+        to: booking.hotelId.contactEmail,
+        subject: `Net Payout Transferred (${booking.bookingRef}) — $${booking.hotelNetAmount} USD`,
+        heading: "StayLux Net Hotel Payout Sent",
+        bookingRef: booking.bookingRef || String(booking._id),
+        hotelName: booking.hotelId.name || "Your Property",
+        roomName: booking.roomName || booking.roomType,
+        roomsCount: booking.roomsCount || 1,
+        arrivalDate: new Date(booking.arrivalDate),
+        departureDate: new Date(booking.departureDate),
+        totalPrice: booking.hotelNetAmount || 0,
+        priceLabel: "Net Payout Transferred",
+        statusLabel: `Paid to Hotel (Transfer Ref: ${payoutReference})`,
+        extraNote: `Gross: $${booking.finalAmount} USD • Website Commission (${booking.commissionRate}%): -$${booking.commissionAmount} USD • Transferred Net: $${booking.hotelNetAmount} USD.`,
+      }).catch(() => {});
+    }
+
     res.status(200).json({
-      message: `Commission marked as ${commissionStatus}`,
+      message: `Hotel payout marked as ${payoutStatus.replace(/_/g, " ")}`,
       booking,
     });
   } catch (error) {
@@ -380,9 +685,13 @@ export const settleHotelDueCommissions = async (
 ) => {
   try {
     const { hotelId } = req.params;
-    const settlementReference = String(
-      req.body?.settlementReference || `SETTLE-${Date.now()}`
-    );
+    const payoutReference = String(
+      req.body?.payoutReference ||
+        req.body?.settlementReference ||
+        `PAYOUT-${Date.now()}`
+    )
+      .trim()
+      .slice(0, 120);
 
     const hotel = await Hotel.findById(hotelId);
     if (!hotel) {
@@ -390,20 +699,23 @@ export const settleHotelDueCommissions = async (
     }
 
     const result = await Booking.updateMany(
-      { hotelId, commissionStatus: "Due" },
+      { hotelId, payoutStatus: { $in: ["Payable", "Overdue"] } },
       {
         $set: {
+          payoutStatus: "Paid_To_Hotel",
+          payoutPaidAt: new Date(),
+          payoutReference,
           commissionStatus: "Paid",
           commissionPaidAt: new Date(),
-          settlementReference,
+          settlementReference: payoutReference,
         },
       }
     );
 
     res.status(200).json({
-      message: `Settled ${result.modifiedCount} due booking commission(s) for ${hotel.name}`,
+      message: `Marked ${result.modifiedCount} payable/overdue hotel payout(s) as transferred for ${hotel.name}`,
       modifiedCount: result.modifiedCount,
-      settlementReference,
+      payoutReference,
     });
   } catch (error) {
     next(error);

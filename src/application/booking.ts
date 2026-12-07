@@ -2,7 +2,7 @@ import { Request, Response, NextFunction } from "express";
 import mongoose from "mongoose";
 import Booking from "../infrastructure/schemas/Booking";
 import Hotel, { normalizeHotelDoc } from "../infrastructure/schemas/Hotel";
-import { getPlatformSettings } from "../infrastructure/schemas/PlatformSettings";
+import { getCachedPlatformSettings } from "../infrastructure/schemas/PlatformSettings";
 import { CreateBookingDTO } from "../domain/dtos/booking";
 import ValidationError from "../domain/errors/validation-error";
 import NotFoundError from "../domain/errors/not-found-error";
@@ -12,15 +12,18 @@ import Offer from "../infrastructure/schemas/Offer";
 import { assertRoomAvailability, findMatchingRoomType } from "./availability";
 import logger from "../infrastructure/logger";
 import {
-  FALLBACK_WHATSAPP_NUMBER,
   VALID_BOOKING_STATUSES,
   VALID_PAYMENT_STATUSES,
-  buildWhatsAppOrderLink,
+  buildAdminGuestConfirmationWhatsAppLink,
+  buildAdminPaymentProofWhatsAppLink,
+  computePayoutSchedule,
   evaluatePromoCode,
   generateBookingRef,
+  getAdminContactChannels,
+  sanitizeBookingForPartner,
   sendBookingEmail,
+  syncBookingLifecycleStatuses,
   syncCommissionStatusForBooking,
-  syncCompletedStatuses,
 } from "./booking-helpers";
 
 export { evaluatePromoCode } from "./booking-helpers";
@@ -113,7 +116,7 @@ export const createBooking = async (
         "This hotel is not currently accepting online reservations."
       );
     }
-    const hotel = normalizeHotelDoc(hotelDoc);
+    const hotel = normalizeHotelDoc(hotelDoc, { includePrivateContact: true });
 
     const arrival = new Date(data.arrivalDate);
     const departure = new Date(data.departureDate);
@@ -154,221 +157,243 @@ export const createBooking = async (
         nights * roomsCount * Number(matchedRoom.price || hotel.price) * 100
       ) / 100;
 
-    const {
-      created,
-      promoEval,
-      finalPrice,
-      commissionRate,
-      commissionAmount,
-      hotelNetAmount,
-      initialStatus,
-      paymentMethod,
-      hotelWhatsappClean,
-      whatsappOrderUrl,
-      bookingRef,
-    } = await withHotelBookingLock(String(hotel._id), async () => {
-      await assertRoomAvailability({
-        hotelId: data.hotelId,
-        roomTypes,
-        matchedRoom,
-        arrival,
-        departure,
-        roomsCount,
-      });
+    const [platformSettings, adminChannels] = await Promise.all([
+      getCachedPlatformSettings(),
+      getAdminContactChannels(),
+    ]);
 
-      const promoEvalInner = await evaluatePromoCode(
-        data.promoCode || "",
-        subtotal,
-        matchedRoom.type || normalizedRoomKey,
-        nights,
-        String(hotel._id),
-        normalizedRoomKey
-      );
-      if (data.promoCode && !promoEvalInner.valid) {
-        throw new ValidationError(promoEvalInner.reason || "Invalid promo code");
-      }
+    const holdHours = Math.max(1, Number(platformSettings.paymentHoldHours ?? 12));
+    const maxHoldDate = new Date(Date.now() + holdHours * 3_600_000);
+    const arrivalCutoff = new Date(arrival.getTime() + 12 * 3_600_000);
+    const paymentExpiresAt =
+      maxHoldDate < arrivalCutoff ? maxHoldDate : arrivalCutoff;
 
-      // Atomically reserve a redemption slot when promo has a maxUses cap
-      let promoReserved = false;
-      if (promoEvalInner.valid && promoEvalInner.code) {
-        const claimed = await Offer.findOneAndUpdate(
-          {
-            code: promoEvalInner.code,
-            isActive: true,
-            $or: [
-              { maxUses: null },
-              { maxUses: { $exists: false } },
-              { maxUses: { $lte: 0 } },
-              { $expr: { $lt: ["$usedCount", "$maxUses"] } },
-            ],
-          },
-          { $inc: { usedCount: 1 } },
-          { new: true }
-        );
-        if (!claimed) {
-          throw new ValidationError(
-            `Promo code ${promoEvalInner.code} has reached its redemption limit.`
-          );
-        }
-        promoReserved = true;
-      }
-
-      const finalPriceInner = Math.max(
-        1,
-        Math.round((subtotal - promoEvalInner.discountAmount) * 100) / 100
-      );
-
-      const platformSettings = await getPlatformSettings();
-      const commissionRateInner =
-        hotel.commissionRate !== null && hotel.commissionRate !== undefined
-          ? Number(hotel.commissionRate)
-          : Number(platformSettings.defaultCommissionRate ?? 10);
-      const commissionAmountInner =
-        Math.round(((finalPriceInner * commissionRateInner) / 100) * 100) / 100;
-      const hotelNetAmountInner =
-        Math.round(Math.max(0, finalPriceInner - commissionAmountInner) * 100) / 100;
-
-      const bookingRefInner = generateBookingRef();
-      const paymentMethodInner = data.paymentMethod || "whatsapp";
-      const paymentStatus =
-        paymentMethodInner === "pay_at_hotel" ? "Pay_At_Hotel" : "Pending_WhatsApp";
-      const initialStatusInner =
-        paymentMethodInner === "pay_at_hotel" ? "Confirmed" : "Pending_Confirmation";
-      const initialCommissionStatus =
-        initialStatusInner === "Confirmed" ? "Due" : "Pending";
-
-      const hotelWhatsappCleanInner = (hotel.whatsappNumber || "").replace(/[^0-9]/g, "");
-      const whatsappTargetNumber =
-        hotelWhatsappCleanInner.length >= 7
-          ? hotelWhatsappCleanInner
-          : FALLBACK_WHATSAPP_NUMBER;
-
-      const whatsappOrderUrlInner = buildWhatsAppOrderLink({
-        targetWhatsappNumber: whatsappTargetNumber,
-        bookingRef: bookingRefInner,
-        hotelName: hotel.name,
-        hotelLocation: hotel.location,
-        roomName: matchedRoom.name,
-        roomsCount,
-        firstName: data.firstName,
-        lastName: data.lastName,
-        phone: data.phone,
-        arrivalDate: arrival,
-        departureDate: departure,
-        nights,
-        adults: data.adults,
-        children: data.children,
-        totalPrice: finalPriceInner,
-        discountAmount: promoEvalInner.discountAmount,
-        promoCode: promoEvalInner.valid ? promoEvalInner.code : undefined,
-        specialRequests: data.specialRequests,
-      });
-
-      try {
-        const createdDoc = await Booking.create({
-          bookingRef: bookingRefInner,
+    const { created, adminWhatsappUrl } = await withHotelBookingLock(
+      String(hotel._id),
+      async () => {
+        await assertRoomAvailability({
           hotelId: data.hotelId,
-          userId,
-          firstName: data.firstName,
-          lastName: data.lastName,
-          email: data.email,
-          phone: data.phone,
-          arrivalDate: arrival,
-          departureDate: departure,
-          roomType: matchedRoom.type || normalizedRoomKey,
-          roomKey: normalizedRoomKey,
-          roomName: matchedRoom.name,
+          roomTypes,
+          matchedRoom,
+          arrival,
+          departure,
           roomsCount,
-          adults: data.adults,
-          children: data.children,
-          specialRequests: data.specialRequests || "",
-          promoCode: promoEvalInner.valid ? promoEvalInner.code : "",
-          subtotalAmount: subtotal,
-          discountAmount: promoEvalInner.discountAmount,
-          discountFundedBy: promoEvalInner.valid ? promoEvalInner.fundedBy : "none",
-          finalAmount: finalPriceInner,
-          commissionRate: commissionRateInner,
-          commissionAmount: commissionAmountInner,
-          hotelNetAmount: hotelNetAmountInner,
-          commissionStatus: initialCommissionStatus,
-          payment: String(finalPriceInner),
-          paymentMethod: paymentMethodInner,
-          paymentStatus,
-          whatsappTargetNumber,
-          whatsappOrderUrl: whatsappOrderUrlInner,
-          status: initialStatusInner,
-          confirmedAt: initialStatusInner === "Confirmed" ? new Date() : null,
         });
 
-        return {
-          created: createdDoc,
-          promoEval: promoEvalInner,
-          finalPrice: finalPriceInner,
-          commissionRate: commissionRateInner,
-          commissionAmount: commissionAmountInner,
-          hotelNetAmount: hotelNetAmountInner,
-          initialStatus: initialStatusInner,
-          paymentMethod: paymentMethodInner,
-          hotelWhatsappClean: hotelWhatsappCleanInner,
-          whatsappOrderUrl: whatsappOrderUrlInner,
-          bookingRef: bookingRefInner,
-        };
-      } catch (createErr) {
-        if (promoReserved && promoEvalInner.code) {
-          Offer.updateOne(
-            { code: promoEvalInner.code, usedCount: { $gt: 0 } },
-            { $inc: { usedCount: -1 } }
-          ).catch(() => {});
+        const promoEvalInner = await evaluatePromoCode(
+          data.promoCode || "",
+          subtotal,
+          matchedRoom.type || normalizedRoomKey,
+          nights,
+          String(hotel._id),
+          normalizedRoomKey
+        );
+        if (data.promoCode && !promoEvalInner.valid) {
+          throw new ValidationError(promoEvalInner.reason || "Invalid promo code");
         }
-        throw createErr;
-      }
-    });
-    void promoEval;
 
-    sendBookingEmail({
-      to: data.email,
-      subject: `StayLux Reservation (${bookingRef}) — ${hotel.name}`,
-      heading: "Reservation Received",
-      bookingRef,
-      hotelName: hotel.name,
-      roomName: matchedRoom.name,
-      roomsCount,
-      arrivalDate: arrival,
-      departureDate: departure,
-      totalPrice: finalPrice,
-      whatsappUrl: whatsappOrderUrl,
-      statusLabel:
-        paymentMethod === "whatsapp"
-          ? `Awaiting Confirmation via ${hotel.name}'s WhatsApp`
-          : "Confirmed — Pay at Property",
-    }).catch((err) =>
-      logger.warn("Guest booking email skipped:", err?.message ?? err)
+        let promoReserved = false;
+        if (promoEvalInner.valid && promoEvalInner.code) {
+          const claimed = await Offer.findOneAndUpdate(
+            {
+              code: promoEvalInner.code,
+              isActive: true,
+              $or: [
+                { maxUses: null },
+                { maxUses: { $exists: false } },
+                { maxUses: { $lte: 0 } },
+                { $expr: { $lt: ["$usedCount", "$maxUses"] } },
+              ],
+            },
+            { $inc: { usedCount: 1 } },
+            { new: true }
+          );
+          if (!claimed) {
+            throw new ValidationError(
+              `Promo code ${promoEvalInner.code} has reached its redemption limit.`
+            );
+          }
+          promoReserved = true;
+        }
+
+        const finalPriceInner = Math.max(
+          1,
+          Math.round((subtotal - promoEvalInner.discountAmount) * 100) / 100
+        );
+
+        const commissionRateInner =
+          hotel.commissionRate !== null && hotel.commissionRate !== undefined
+            ? Number(hotel.commissionRate)
+            : Number(platformSettings.defaultCommissionRate ?? 10);
+        const commissionAmountInner =
+          Math.round(((finalPriceInner * commissionRateInner) / 100) * 100) / 100;
+        const hotelNetAmountInner =
+          Math.round(Math.max(0, finalPriceInner - commissionAmountInner) * 100) / 100;
+
+        const bookingRefInner = generateBookingRef();
+        const adminWaUrl = buildAdminPaymentProofWhatsAppLink({
+          adminWhatsappDigits: adminChannels.adminWhatsappDigits,
+          bookingRef: bookingRefInner,
+          hotelName: hotel.name,
+          hotelLocation: hotel.location,
+          roomName: matchedRoom.name,
+          roomsCount,
+          firstName: data.firstName,
+          lastName: data.lastName,
+          arrivalDate: arrival,
+          departureDate: departure,
+          nights,
+          totalPrice: finalPriceInner,
+          discountAmount: promoEvalInner.discountAmount,
+          promoCode: promoEvalInner.valid ? promoEvalInner.code : undefined,
+        });
+
+        try {
+          const createdDoc = await Booking.create({
+            bookingRef: bookingRefInner,
+            hotelId: data.hotelId,
+            userId,
+            firstName: data.firstName,
+            lastName: data.lastName,
+            email: data.email,
+            phone: data.phone,
+            arrivalDate: arrival,
+            departureDate: departure,
+            roomType: matchedRoom.type || normalizedRoomKey,
+            roomKey: normalizedRoomKey,
+            roomName: matchedRoom.name,
+            roomsCount,
+            adults: data.adults,
+            children: data.children,
+            specialRequests: data.specialRequests || "",
+            promoCode: promoEvalInner.valid ? promoEvalInner.code : "",
+            subtotalAmount: subtotal,
+            discountAmount: promoEvalInner.discountAmount,
+            discountFundedBy: promoEvalInner.valid ? promoEvalInner.fundedBy : "none",
+            finalAmount: finalPriceInner,
+            commissionRate: commissionRateInner,
+            commissionAmount: commissionAmountInner,
+            hotelNetAmount: hotelNetAmountInner,
+            commissionStatus: "Pending",
+            payoutStatus: "Pending_Payment",
+            payment: String(finalPriceInner),
+            paymentMethod: "bank_transfer",
+            paymentStatus: "Awaiting_Bank_Transfer",
+            paymentExpiresAt,
+            whatsappTargetNumber: adminChannels.adminWhatsappDigits,
+            whatsappOrderUrl: adminWaUrl,
+            status: "Pending_Payment",
+            adminConfirmed: false,
+          });
+
+          return {
+            created: createdDoc,
+            adminWhatsappUrl: adminWaUrl,
+          };
+        } catch (createErr) {
+          if (promoReserved && promoEvalInner.code) {
+            Offer.updateOne(
+              { code: promoEvalInner.code, usedCount: { $gt: 0 } },
+              { $inc: { usedCount: -1 } }
+            ).catch(() => {});
+          }
+          throw createErr;
+        }
+      }
     );
 
-    if (hotel.contactEmail) {
-      sendBookingEmail({
-        to: hotel.contactEmail,
-        subject: `New StayLux Booking (${bookingRef}) — ${data.firstName} ${data.lastName}`,
-        heading: "New Guest Reservation Alert",
-        bookingRef,
-        hotelName: hotel.name,
-        roomName: matchedRoom.name,
-        roomsCount,
-        arrivalDate: arrival,
-        departureDate: departure,
-        totalPrice: finalPrice,
-        statusLabel: `${initialStatus} (Guest: ${data.firstName} ${data.lastName}, ${data.phone})`,
-        extraNote: `Platform commission (${commissionRate}%): $${commissionAmount} USD • Hotel Net: $${hotelNetAmount} USD. Manage this booking in your StayLux Hotel Partner Portal.`,
-      }).catch((err) =>
-        logger.warn("Hotel partner alert email skipped:", err?.message ?? err)
-      );
-    }
+    // Per Admin-Mediated workflow: NO "Booking Confirmed" email is sent at creation.
+    // Official confirmation email is triggered ONLY after Admin manually verifies the bank transfer.
 
     res.status(201).json({
-      message: "Booking created successfully",
+      message:
+        "Reservation held for bank transfer. Complete payment within the hold window and submit proof to StayLux Admin.",
       booking: created,
-      whatsappOrderUrl,
-      hotelWhatsappRouted: hotelWhatsappClean.length >= 7,
+      bankDetails: platformSettings.bankDetails,
+      paymentHoldHours: holdHours,
+      freeCancellationDays: platformSettings.freeCancellationDays,
+      adminWhatsappUrl,
+      adminSupportEmail: adminChannels.adminEmail,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const submitPaymentProof = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const { id } = req.params;
+    const userId = (req as any)?.auth?.userId;
+
+    const paymentReference = String(req.body?.paymentReference || "").trim().slice(0, 120);
+    const paymentProofImage = String(req.body?.paymentProofImage || "").trim();
+
+    if (paymentReference.length < 3 && !paymentProofImage) {
+      throw new ValidationError(
+        "Please enter your bank transfer reference number or upload a payment slip image."
+      );
+    }
+    if (
+      paymentProofImage &&
+      !/^(?:https?:\/\/|data:image\/(?:png|jpe?g|webp|gif|avif);base64,)/i.test(
+        paymentProofImage
+      )
+    ) {
+      throw new ValidationError("Invalid payment slip image format");
+    }
+
+    const booking: any = await Booking.findById(id).populate({
+      path: "hotelId",
+      model: "Hotel",
+      select: "name location",
+    });
+    if (!booking) {
+      throw new NotFoundError("Booking not found");
+    }
+    if (booking.userId !== userId) {
+      throw new ForbiddenError("You can only submit payment proof for your own bookings");
+    }
+    if (["Canceled", "Expired", "No_Show"].includes(booking.status)) {
+      throw new ValidationError("This booking is no longer active.");
+    }
+    if (booking.paymentStatus === "Paid" || booking.adminConfirmed) {
+      throw new ValidationError("This booking payment has already been verified.");
+    }
+
+    booking.paymentReference = paymentReference || booking.paymentReference;
+    if (paymentProofImage) {
+      booking.paymentProofImage = paymentProofImage;
+    }
+    booking.paymentProofSubmittedAt = new Date();
+    booking.paymentStatus = "Proof_Submitted";
+    await booking.save();
+
+    const adminChannels = await getAdminContactChannels();
+    sendBookingEmail({
+      to: adminChannels.adminEmail,
+      subject: `Bank Transfer Proof Submitted — ${booking.bookingRef}`,
+      heading: "Guest Submitted Bank Transfer Proof",
+      bookingRef: booking.bookingRef || String(booking._id),
+      hotelName: booking.hotelId?.name || "StayLux Property",
+      roomName: booking.roomName || booking.roomType,
+      roomsCount: booking.roomsCount || 1,
+      arrivalDate: new Date(booking.arrivalDate),
+      departureDate: new Date(booking.departureDate),
+      totalPrice: booking.finalAmount || booking.payment,
+      statusLabel: `Proof Submitted (Ref: ${booking.paymentReference || "Slip Uploaded"})`,
+      extraNote: `Guest: ${booking.firstName} ${booking.lastName} (${booking.email}, ${booking.phone}). Review & confirm in StayLux Admin Panel.`,
+    }).catch((err) =>
+      logger.warn("Admin payment proof alert email skipped:", err?.message ?? err)
+    );
+
+    res.status(200).json({
+      message:
+        "Payment proof submitted! StayLux Admin will verify your bank transfer and send your official confirmation shortly.",
+      booking,
     });
   } catch (error) {
     next(error);
@@ -382,7 +407,7 @@ export const getBookingsbyHotelId = async (
 ) => {
   try {
     const { id } = req.params;
-    await syncCompletedStatuses({ hotelId: id });
+    await syncBookingLifecycleStatuses({ hotelId: id });
     const bookings = await Booking.find({ hotelId: id }).sort({ createdAt: -1 });
     res.status(200).json({ bookings });
   } catch (error) {
@@ -405,13 +430,16 @@ export const getPartnerBookings = async (
       return;
     }
 
-    await syncCompletedStatuses({ hotelId: { $in: hotelIds } });
+    await syncBookingLifecycleStatuses({ hotelId: { $in: hotelIds } });
 
     const bookings = await Booking.find({ hotelId: { $in: hotelIds } })
-      .populate({ path: "hotelId", model: "Hotel" })
+      .populate({ path: "hotelId", model: "Hotel", select: "name location image" })
       .sort({ createdAt: -1 });
 
-    res.status(200).json({ bookings });
+    // Strictly mask guest contact details & payment slips on the server
+    res.status(200).json({
+      bookings: bookings.map(sanitizeBookingForPartner),
+    });
   } catch (error) {
     next(error);
   }
@@ -431,13 +459,27 @@ export const getBookingsbyUserId = async (
       throw new ForbiddenError("You can only view your own bookings");
     }
 
-    await syncCompletedStatuses({ userId: id });
+    await syncBookingLifecycleStatuses({ userId: id });
 
-    const bookings = await Booking.find({ userId: id })
-      .populate({ path: "hotelId", model: "Hotel" })
-      .sort({ createdAt: -1 });
+    const [bookings, settings, adminChannels] = await Promise.all([
+      Booking.find({ userId: id })
+        .populate({
+          path: "hotelId",
+          model: "Hotel",
+          select: "name location image policies",
+        })
+        .sort({ createdAt: -1 }),
+      getCachedPlatformSettings(),
+      getAdminContactChannels(),
+    ]);
 
-    res.status(200).json({ bookings: bookings || [] });
+    res.status(200).json({
+      bookings: bookings || [],
+      bankDetails: settings.bankDetails,
+      freeCancellationDays: settings.freeCancellationDays,
+      adminWhatsappDigits: adminChannels.adminWhatsappDigits,
+      adminSupportEmail: adminChannels.adminEmail,
+    });
   } catch (error) {
     next(error);
   }
@@ -449,7 +491,7 @@ export const cancelBooking = async (
   next: NextFunction
 ) => {
   try {
-    const { bookingId, reason = "" } = req.body;
+    const { bookingId, reason = "", refundBankDetails } = req.body;
     if (!bookingId || !mongoose.Types.ObjectId.isValid(String(bookingId))) {
       throw new ValidationError("Valid bookingId is required");
     }
@@ -465,34 +507,77 @@ export const cancelBooking = async (
       throw new NotFoundError("Booking not found");
     }
 
-    const hotelObj: any = booking.hotelId;
-    const isHotelOwner = Boolean(
-      hotelObj?.ownerId && hotelObj.ownerId === requesterId
-    );
-
-    if (booking.userId !== requesterId && !adminAllowed && !isHotelOwner) {
+    // Strict Admin-mediated rule: Only the Guest (within policy) or Admin can cancel.
+    // Hotel partners manage room inventory only and cannot cancel guest reservations.
+    if (booking.userId !== requesterId && !adminAllowed) {
       throw new ForbiddenError("You are not authorized to cancel this booking");
     }
 
-    if (booking.status === "Canceled") {
-      throw new ValidationError("Booking is already canceled");
+    if (booking.status === "Canceled" || booking.status === "Expired") {
+      throw new ValidationError("Booking is already canceled or expired");
+    }
+
+    const settings = await getCachedPlatformSettings();
+    const isPaidOrConfirmed =
+      booking.paymentStatus === "Paid" ||
+      booking.adminConfirmed === true ||
+      ["Confirmed", "Checked_In", "Ongoing"].includes(booking.status);
+
+    // Enforce 7-day pre-arrival cutoff for paid guest self-cancellations
+    if (!adminAllowed && isPaidOrConfirmed) {
+      const freeDays = Math.max(0, Number(settings.freeCancellationDays ?? 7));
+      const nowMs = Date.now();
+      const arrivalMs = new Date(booking.arrivalDate).getTime();
+      const daysUntilArrival = (arrivalMs - nowMs) / 86_400_000;
+
+      if (daysUntilArrival < freeDays) {
+        throw new ValidationError(
+          `Free cancellation is available up to ${freeDays} days before arrival. Bookings within ${freeDays} days of check-in are non-refundable — please contact StayLux Admin for emergency assistance.`
+        );
+      }
+
+      const bankName = String(refundBankDetails?.bankName || "").trim();
+      const accountName = String(refundBankDetails?.accountName || "").trim();
+      const accountNumber = String(refundBankDetails?.accountNumber || "").trim();
+      if (!bankName || !accountName || !accountNumber) {
+        throw new ValidationError(
+          "Please provide your Bank Name, Account Holder Name, and Account Number so StayLux Admin can process your bank refund."
+        );
+      }
+
+      booking.refundBankDetails = {
+        bankName: bankName.slice(0, 120),
+        branchName: String(refundBankDetails?.branchName || "").trim().slice(0, 120),
+        accountName: accountName.slice(0, 120),
+        accountNumber: accountNumber.slice(0, 64),
+      };
     }
 
     booking.status = "Canceled";
     booking.adminConfirmed = false;
-    booking.canceledBy = adminAllowed
-      ? "admin"
-      : isHotelOwner
-      ? "hotel"
-      : "guest";
+    booking.payoutStatus = "Voided";
+    booking.canceledBy = adminAllowed ? "admin" : "guest";
     booking.cancellationReason = String(reason || "").slice(0, 500);
+
+    if (isPaidOrConfirmed && booking.refundStatus !== "Refunded") {
+      booking.refundStatus = "Refund_Pending";
+      booking.refundAmount = Number(booking.finalAmount || booking.payment || 0);
+    }
+
     syncCommissionStatusForBooking(booking);
     await booking.save();
 
+    const hotelObj: any = booking.hotelId;
+    const adminChannels = await getAdminContactChannels();
+
+    // 1. Email Guest confirming cancellation (+ refund status if paid)
     sendBookingEmail({
       to: booking.email,
       subject: `StayLux Booking Canceled (${booking.bookingRef || booking._id})`,
-      heading: "Reservation Canceled",
+      heading:
+        booking.refundStatus === "Refund_Pending"
+          ? "Reservation Canceled — Bank Refund Queued"
+          : "Reservation Canceled",
       bookingRef: booking.bookingRef || String(booking._id),
       hotelName: hotelObj?.name || "StayLux Property",
       roomName: booking.roomName || booking.roomType,
@@ -500,15 +585,69 @@ export const cancelBooking = async (
       arrivalDate: new Date(booking.arrivalDate),
       departureDate: new Date(booking.departureDate),
       totalPrice: booking.finalAmount || booking.payment,
-      statusLabel: `Canceled (by ${booking.canceledBy})`,
-      extraNote: booking.cancellationReason
-        ? `Reason: ${booking.cancellationReason}`
-        : undefined,
+      statusLabel:
+        booking.refundStatus === "Refund_Pending"
+          ? "Canceled — Full Bank Refund Pending Admin Processing"
+          : `Canceled (by ${booking.canceledBy})`,
+      extraNote:
+        booking.refundStatus === "Refund_Pending"
+          ? `Your full refund of $${booking.refundAmount} USD will be transferred to your provided bank account within 3–5 business days.`
+          : booking.cancellationReason
+          ? `Reason: ${booking.cancellationReason}`
+          : undefined,
     }).catch((err) =>
-      logger.warn("Cancellation email skipped:", err?.message ?? err)
+      logger.warn("Guest cancellation email skipped:", err?.message ?? err)
     );
 
-    res.status(200).json({ message: "Booking successfully canceled", booking });
+    // 2. Automatically inform the Hotel Partner (zero guest contact info leaked!)
+    if (hotelObj?.contactEmail) {
+      sendBookingEmail({
+        to: hotelObj.contactEmail,
+        subject: `StayLux Booking Canceled (${booking.bookingRef}) — Rooms Released`,
+        heading: "Guest Reservation Canceled — Inventory Released",
+        bookingRef: booking.bookingRef || String(booking._id),
+        hotelName: hotelObj.name || "StayLux Property",
+        roomName: booking.roomName || booking.roomType,
+        roomsCount: booking.roomsCount || 1,
+        arrivalDate: new Date(booking.arrivalDate),
+        departureDate: new Date(booking.departureDate),
+        totalPrice: booking.hotelNetAmount || 0,
+        priceLabel: "Voided Hotel Net Payout",
+        statusLabel: "Canceled — Rooms Automatically Restored to Live Availability",
+        extraNote: `Guest: ${booking.firstName} ${booking.lastName}. Your ${booking.roomsCount || 1} room(s) have been automatically released back into StayLux availability.${
+          booking.cancellationReason ? ` Reason: ${booking.cancellationReason}` : ""
+        }`,
+      }).catch((err) =>
+        logger.warn("Hotel partner cancellation email skipped:", err?.message ?? err)
+      );
+    }
+
+    // 3. If paid refund is pending, alert StayLux Admin immediately
+    if (booking.refundStatus === "Refund_Pending") {
+      sendBookingEmail({
+        to: adminChannels.adminEmail,
+        subject: `Refund Required (${booking.bookingRef}) — $${booking.refundAmount} USD`,
+        heading: "Action Required: Guest Bank Refund Requested",
+        bookingRef: booking.bookingRef || String(booking._id),
+        hotelName: hotelObj?.name || "StayLux Property",
+        roomName: booking.roomName || booking.roomType,
+        roomsCount: booking.roomsCount || 1,
+        arrivalDate: new Date(booking.arrivalDate),
+        departureDate: new Date(booking.departureDate),
+        totalPrice: booking.refundAmount,
+        priceLabel: "Refund Payable",
+        statusLabel: "Refund Pending",
+        extraNote: `Guest ${booking.firstName} ${booking.lastName} canceled within the ${settings.freeCancellationDays}-day free window. Review refund bank details & mark refunded in StayLux Admin Panel.`,
+      }).catch(() => {});
+    }
+
+    res.status(200).json({
+      message:
+        booking.refundStatus === "Refund_Pending"
+          ? "Booking canceled, rooms released, hotel notified, and your bank refund request has been sent to StayLux Admin."
+          : "Booking canceled and held rooms released immediately.",
+      booking,
+    });
   } catch (error) {
     next(error);
   }
@@ -520,11 +659,10 @@ export const getAllBookings = async (
   next: NextFunction
 ) => {
   try {
-    await syncCompletedStatuses({});
+    await syncBookingLifecycleStatuses({});
     const bookings = await Booking.find()
       .populate({ path: "hotelId", model: "Hotel" })
       .sort({ createdAt: -1 });
-
     res.status(200).json({ bookings });
   } catch (error) {
     next(error);
@@ -538,93 +676,7 @@ export const updateBookingStatusAdmin = async (
 ) => {
   try {
     const { id } = req.params;
-    const adminUserId = (req as any)?.auth?.userId || null;
-    const { status, paymentStatus, cancellationReason, adminConfirmed } =
-      req.body;
-
-    const booking: any = await Booking.findById(id);
-    if (!booking) {
-      throw new NotFoundError("Booking not found");
-    }
-
-    if (
-      status &&
-      (VALID_BOOKING_STATUSES as readonly string[]).includes(status)
-    ) {
-      booking.status = status;
-      if (status === "Confirmed" && !booking.confirmedAt) {
-        booking.confirmedAt = new Date();
-      }
-      if (status === "Canceled" || status === "No_Show") {
-        booking.canceledBy = "admin";
-        booking.adminConfirmed = false;
-        booking.adminConfirmedAt = null;
-        if (cancellationReason) {
-          booking.cancellationReason = String(cancellationReason);
-        }
-      } else if (
-        ["Confirmed", "Checked_In", "Completed"].includes(status) &&
-        adminConfirmed !== false
-      ) {
-        booking.adminConfirmed = true;
-        booking.adminConfirmedAt = booking.adminConfirmedAt || new Date();
-        booking.adminConfirmedBy = adminUserId;
-      }
-      syncCommissionStatusForBooking(booking);
-    }
-
-    if (
-      paymentStatus &&
-      (VALID_PAYMENT_STATUSES as readonly string[]).includes(paymentStatus)
-    ) {
-      booking.paymentStatus = paymentStatus;
-      if (
-        paymentStatus === "Paid" &&
-        booking.status !== "Canceled" &&
-        booking.status !== "No_Show" &&
-        adminConfirmed !== false
-      ) {
-        booking.adminConfirmed = true;
-        booking.adminConfirmedAt = booking.adminConfirmedAt || new Date();
-        booking.adminConfirmedBy = adminUserId;
-      }
-    }
-
-    if (typeof adminConfirmed === "boolean") {
-      if (
-        adminConfirmed &&
-        (booking.status === "Canceled" || booking.status === "No_Show")
-      ) {
-        throw new ValidationError(
-          "Cannot confirm a canceled or no-show booking"
-        );
-      }
-      booking.adminConfirmed = adminConfirmed;
-      booking.adminConfirmedAt = adminConfirmed ? new Date() : null;
-      booking.adminConfirmedBy = adminConfirmed ? adminUserId : null;
-      if (adminConfirmed && booking.status === "Pending_Confirmation") {
-        booking.status = "Confirmed";
-        booking.confirmedAt = booking.confirmedAt || new Date();
-        syncCommissionStatusForBooking(booking);
-      }
-    }
-
-    await booking.save();
-    res.status(200).json({ message: "Booking updated", booking });
-  } catch (error) {
-    next(error);
-  }
-};
-
-export const updateBookingStatusPartner = async (
-  req: Request,
-  res: Response,
-  next: NextFunction
-) => {
-  try {
-    const { id } = req.params;
-    const userId = (req as any)?.auth?.userId;
-    const { status, paymentStatus, cancellationReason } = req.body;
+    const { status, paymentStatus, adminConfirmed } = req.body;
 
     const booking: any = await Booking.findById(id).populate({
       path: "hotelId",
@@ -634,71 +686,247 @@ export const updateBookingStatusPartner = async (
       throw new NotFoundError("Booking not found");
     }
 
-    const hotelObj: any = booking.hotelId;
-    if (!hotelObj || hotelObj.ownerId !== userId) {
-      throw new ForbiddenError(
-        "You can only manage reservations for your own hotels"
-      );
-    }
+    const wasConfirmed =
+      booking.adminConfirmed === true || booking.status === "Confirmed";
+    const wasCanceled = ["Canceled", "No_Show", "Expired"].includes(booking.status);
 
-    const previousStatus = booking.status;
-
-    if (status && (VALID_BOOKING_STATUSES as readonly string[]).includes(status)) {
+    if (status) {
+      if (!(VALID_BOOKING_STATUSES as readonly string[]).includes(status)) {
+        throw new ValidationError("Invalid booking status");
+      }
       booking.status = status;
       if (status === "Confirmed" && !booking.confirmedAt) {
         booking.confirmedAt = new Date();
       }
-      if (status === "Canceled" || status === "No_Show") {
-        booking.canceledBy = "hotel";
-        booking.cancellationReason = String(
-          cancellationReason ||
-            (status === "No_Show" ? "Guest no-show" : "Canceled by hotel")
-        );
+      if (status === "Canceled") {
+        booking.canceledBy = "admin";
       }
-      syncCommissionStatusForBooking(booking);
     }
 
-    if (
-      paymentStatus &&
-      (VALID_PAYMENT_STATUSES as readonly string[]).includes(paymentStatus)
-    ) {
+    if (paymentStatus) {
+      if (!(VALID_PAYMENT_STATUSES as readonly string[]).includes(paymentStatus)) {
+        throw new ValidationError("Invalid payment status");
+      }
       booking.paymentStatus = paymentStatus;
     }
 
+    const adminUserId = (req as any)?.auth?.userId || null;
+    const isNowConfirming =
+      adminConfirmed === true ||
+      status === "Confirmed" ||
+      (paymentStatus === "Paid" && !wasConfirmed && status !== "Canceled");
+
+    if (isNowConfirming) {
+      booking.status =
+        status && ["Checked_In", "Completed", "Ongoing"].includes(status)
+          ? status
+          : "Confirmed";
+      booking.paymentStatus = "Paid";
+      booking.adminConfirmed = true;
+      booking.adminConfirmedAt = booking.adminConfirmedAt || new Date();
+      booking.adminConfirmedBy = adminUserId;
+      booking.confirmedAt = booking.confirmedAt || new Date();
+
+      const settings = await getCachedPlatformSettings();
+      if (
+        !booking.payoutReleaseDate ||
+        booking.payoutStatus === "Pending_Payment"
+      ) {
+        const schedule = computePayoutSchedule(
+          new Date(booking.arrivalDate),
+          settings
+        );
+        booking.payoutReleaseDate = schedule.payoutReleaseDate;
+        booking.payoutDueDate = schedule.payoutDueDate;
+        if (booking.payoutStatus !== "Paid_To_Hotel") {
+          booking.payoutStatus = schedule.initialPayoutStatus;
+        }
+      }
+    } else if (
+      adminConfirmed === false ||
+      status === "Canceled" ||
+      status === "No_Show" ||
+      status === "Expired"
+    ) {
+      booking.adminConfirmed = false;
+      booking.adminConfirmedAt = null;
+      booking.adminConfirmedBy = null;
+      if (booking.payoutStatus !== "Paid_To_Hotel") {
+        booking.payoutStatus = "Voided";
+      }
+      if (
+        status === "Canceled" &&
+        wasConfirmed &&
+        booking.refundStatus === "None"
+      ) {
+        booking.refundStatus = "Refund_Pending";
+        booking.refundAmount = Number(booking.finalAmount || booking.payment || 0);
+      }
+    }
+
+    syncCommissionStatusForBooking(booking);
     await booking.save();
 
-    if (
-      status &&
-      status !== previousStatus &&
-      (status === "Confirmed" || status === "Canceled" || status === "No_Show")
-    ) {
+    const hotelObj: any = booking.hotelId;
+    const guestConfirmationWhatsappUrl = buildAdminGuestConfirmationWhatsAppLink({
+      guestPhone: booking.phone,
+      bookingRef: booking.bookingRef || String(booking._id),
+      hotelName: hotelObj?.name || "StayLux Property",
+      hotelLocation: hotelObj?.location || "",
+      roomName: booking.roomName || booking.roomType,
+      roomsCount: booking.roomsCount || 1,
+      firstName: booking.firstName || "Guest",
+      arrivalDate: new Date(booking.arrivalDate),
+      departureDate: new Date(booking.departureDate),
+      totalPrice: Number(booking.finalAmount || booking.payment || 0),
+    });
+
+    // Trigger official confirmation email ONLY after manual Admin confirmation
+    if (isNowConfirming && !wasConfirmed) {
+      const adminChannels = await getAdminContactChannels();
+      const supportWaUrl = adminChannels.adminWhatsappDigits
+        ? `https://wa.me/${adminChannels.adminWhatsappDigits}?text=${encodeURIComponent(
+            `Hello StayLux Support! Question regarding my confirmed booking ${booking.bookingRef}.`
+          )}`
+        : "";
+
       sendBookingEmail({
         to: booking.email,
-        subject: `StayLux Booking ${status} (${booking.bookingRef || booking._id}) — ${hotelObj.name}`,
-        heading:
-          status === "Confirmed"
-            ? "Your Hotel Confirmed Your Reservation!"
-            : `Reservation Marked as ${status}`,
+        subject: `Confirmed! StayLux Booking Voucher (${booking.bookingRef}) — ${
+          hotelObj?.name || "Your Stay"
+        }`,
+        heading: "Payment Verified & Booking Confirmed!",
         bookingRef: booking.bookingRef || String(booking._id),
-        hotelName: hotelObj.name,
+        hotelName: hotelObj?.name || "StayLux Property",
         roomName: booking.roomName || booking.roomType,
         roomsCount: booking.roomsCount || 1,
         arrivalDate: new Date(booking.arrivalDate),
         departureDate: new Date(booking.departureDate),
         totalPrice: booking.finalAmount || booking.payment,
-        statusLabel: status,
+        statusLabel: "Confirmed & Paid (Bank Transfer Verified by StayLux Admin)",
+        whatsappUrl: supportWaUrl,
+        whatsappLabel: "Message StayLux Concierge on WhatsApp",
         extraNote:
-          status === "Canceled" || status === "No_Show"
-            ? `Updated by ${hotelObj.name}${
-                booking.cancellationReason
-                  ? `: ${booking.cancellationReason}`
-                  : ""
-              }. If you believe this was an error, please reply or contact StayLux support.`
-            : `Your stay at ${hotelObj.name} is officially confirmed!`,
+          "Your StayLux loyalty points have been credited! You may print your official reservation voucher anytime from My Account -> My Bookings.",
+      }).catch((err) =>
+        logger.warn("Guest confirmed email skipped:", err?.message ?? err)
+      );
+
+      // Notify Hotel Partner with Net Payout (strictly zero guest contact details!)
+      if (hotelObj?.contactEmail) {
+        sendBookingEmail({
+          to: hotelObj.contactEmail,
+          subject: `Confirmed StayLux Booking (${booking.bookingRef}) — Net Payout $${booking.hotelNetAmount}`,
+          heading: "New Confirmed Reservation (Payment Verified by StayLux)",
+          bookingRef: booking.bookingRef || String(booking._id),
+          hotelName: hotelObj.name || "StayLux Property",
+          roomName: booking.roomName || booking.roomType,
+          roomsCount: booking.roomsCount || 1,
+          arrivalDate: new Date(booking.arrivalDate),
+          departureDate: new Date(booking.departureDate),
+          totalPrice: booking.hotelNetAmount || 0,
+          priceLabel: "Your Net Payout (After Website Commission)",
+          statusLabel: `Confirmed for ${booking.firstName} ${booking.lastName} (${booking.adults} Adults, ${booking.children} Children)`,
+          extraNote: `Gross: $${booking.finalAmount} USD • Website Commission (${booking.commissionRate}%): -$${booking.commissionAmount} USD • Your Net Payout: $${booking.hotelNetAmount} USD. Scheduled Payout Due Date: ${
+            booking.payoutDueDate
+              ? new Date(booking.payoutDueDate).toDateString()
+              : "Per StayLux schedule"
+          }.`,
+        }).catch((err) =>
+          logger.warn("Hotel partner confirmed alert email skipped:", err?.message ?? err)
+        );
+      }
+    }
+
+    // Inform Hotel Partner automatically if Admin cancels a previously active booking
+    if (
+      ["Canceled", "No_Show"].includes(booking.status) &&
+      !wasCanceled &&
+      hotelObj?.contactEmail
+    ) {
+      sendBookingEmail({
+        to: hotelObj.contactEmail,
+        subject: `Booking Canceled (${booking.bookingRef}) — Rooms Restored`,
+        heading: "Reservation Canceled by StayLux Admin",
+        bookingRef: booking.bookingRef || String(booking._id),
+        hotelName: hotelObj.name || "StayLux Property",
+        roomName: booking.roomName || booking.roomType,
+        roomsCount: booking.roomsCount || 1,
+        arrivalDate: new Date(booking.arrivalDate),
+        departureDate: new Date(booking.departureDate),
+        totalPrice: booking.hotelNetAmount || 0,
+        priceLabel: "Voided Hotel Net Payout",
+        statusLabel: `${booking.status} — Rooms Automatically Restored`,
+        extraNote: `Guest: ${booking.firstName} ${booking.lastName}. The reserved rooms are now back in your live StayLux availability.`,
       }).catch(() => {});
     }
 
-    res.status(200).json({ message: "Reservation updated", booking });
+    res.status(200).json({
+      message: isNowConfirming
+        ? "Payment verified, booking confirmed, and official confirmation email sent!"
+        : "Booking updated",
+      booking,
+      guestConfirmationWhatsappUrl,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const markBookingRefundedAdmin = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const { id } = req.params;
+    const refundReference = String(
+      req.body?.refundReference || `REF-${Date.now()}`
+    ).trim().slice(0, 120);
+
+    const booking: any = await Booking.findById(id).populate({
+      path: "hotelId",
+      model: "Hotel",
+      select: "name location",
+    });
+    if (!booking) {
+      throw new NotFoundError("Booking not found");
+    }
+
+    booking.refundStatus = "Refunded";
+    booking.paymentStatus = "Refunded";
+    booking.refundReference = refundReference;
+    booking.refundedAt = new Date();
+    booking.adminConfirmed = false;
+    booking.payoutStatus = "Voided";
+    if (!booking.refundAmount) {
+      booking.refundAmount = Number(booking.finalAmount || booking.payment || 0);
+    }
+    await booking.save();
+
+    sendBookingEmail({
+      to: booking.email,
+      subject: `Bank Refund Completed (${booking.bookingRef}) — $${booking.refundAmount} USD`,
+      heading: "Your StayLux Bank Refund Has Been Sent",
+      bookingRef: booking.bookingRef || String(booking._id),
+      hotelName: booking.hotelId?.name || "StayLux Property",
+      roomName: booking.roomName || booking.roomType,
+      roomsCount: booking.roomsCount || 1,
+      arrivalDate: new Date(booking.arrivalDate),
+      departureDate: new Date(booking.departureDate),
+      totalPrice: booking.refundAmount,
+      priceLabel: "Refunded Amount",
+      statusLabel: `Refunded (Transfer Ref: ${refundReference})`,
+      extraNote:
+        "The bank refund has been transferred to your provided bank account. Please allow 1–2 business days for your bank to post the funds.",
+    }).catch((err) =>
+      logger.warn("Guest refund email skipped:", err?.message ?? err)
+    );
+
+    res.status(200).json({
+      message: `Refund marked complete (Ref: ${refundReference}) and guest notified`,
+      booking,
+    });
   } catch (error) {
     next(error);
   }

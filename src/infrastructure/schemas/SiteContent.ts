@@ -19,9 +19,9 @@ export const DEFAULT_SITE_CONTENT = {
           "Every property is vetted for architectural character, comfort, and service.",
       },
       {
-        title: "24/7 Concierge Desk",
+        title: "24/7 Admin Concierge Desk",
         description:
-          "Direct WhatsApp & human concierge assistance from reservation to check-out.",
+          "StayLux Admin manages your bank transfer verification, WhatsApp & email confirmation, and stay support end-to-end.",
       },
       {
         title: "Global Destinations",
@@ -40,8 +40,8 @@ export const DEFAULT_SITE_CONTENT = {
         description: "Boutique & five-star residences worldwide",
       },
       {
-        title: "24/7 Concierge",
-        description: "Instant WhatsApp & email travel desk",
+        title: "24/7 Verified Support",
+        description: "Admin-managed WhatsApp, email & bank transfer verification",
       },
       {
         title: "Multi-Currency Ease",
@@ -54,18 +54,18 @@ export const DEFAULT_SITE_CONTENT = {
     headline: "Contact StayLux",
     subtitle:
       "Questions about reservations, bespoke group bookings, or hotel partnerships — our dedicated concierge desk is ready to assist.",
-    supportTitle: "Global Concierge Support",
-    supportSubtitle: "Available 24/7 via phone, email, and WhatsApp Store",
-    email: process.env.SUPPORT_EMAIL || "support@staylux.com",
-    phone: process.env.SUPPORT_PHONE || "",
-    whatsappNumber: process.env.WHATSAPP_STORE_NUMBER || "",
-    address: "Colombo 03, Sri Lanka",
-    mapLocation: "Colombo, Sri Lanka",
-    mapTitle: "StayLux Headquarters — Colombo",
+    supportTitle: "Global Concierge & Reservations Desk",
+    supportSubtitle: "Available 24/7 via phone, email, and StayLux Admin WhatsApp",
+    email: process.env.SUPPORT_EMAIL || "concierge@staylux.com",
+    phone: process.env.SUPPORT_PHONE || "+94 11 245 8900",
+    whatsappNumber: process.env.WHATSAPP_STORE_NUMBER || "+94771234567",
+    address: "No. 42 Galle Road, Colombo 03, Sri Lanka",
+    mapLocation: "Colombo 03, Sri Lanka",
+    mapTitle: "StayLux Headquarters — Colombo 03",
     responseTimeNote: "We typically respond within 2 hours",
-    calloutTitle: "Need Immediate Reservation Help?",
+    calloutTitle: "Need Help With a Bank Transfer or Booking?",
     calloutDescription:
-      "Chat directly with our reservations desk on WhatsApp for instant room holds, airport transfers, or special celebration requests, or browse our Help & FAQ guide.",
+      "Send your SLX booking reference and bank transfer receipt to StayLux Admin on WhatsApp or email for fast verification, cancellation assistance, or bespoke requests.",
     socials: {
       facebook: "https://facebook.com",
       twitter: "https://twitter.com",
@@ -80,7 +80,7 @@ export const DEFAULT_SITE_CONTENT = {
       perks: [
         "Complimentary late check-out until 14:00 (subject to availability)",
         "Priority panoramic or garden-view suite allocation",
-        "Direct WhatsApp concierge celebration coordination",
+        "Dedicated StayLux Admin concierge celebration coordination",
       ],
       ctaLink: "/hotels?q=Romantic+luxury+hotel",
     },
@@ -100,7 +100,7 @@ export const DEFAULT_SITE_CONTENT = {
       perks: [
         "Spacious Double, Deluxe & Multi-Guest Suite options",
         "Curated 3-day family-friendly city itinerary on request",
-        "Pay on arrival or instant WhatsApp group confirmation",
+        "12-hour room hold with verified bank transfer & 7-day refund protection",
       ],
       ctaLink: "/hotels",
     },
