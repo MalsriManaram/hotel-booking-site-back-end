@@ -45,7 +45,7 @@ export const DEFAULT_SITE_CONTENT = {
       },
       {
         title: "Multi-Currency Ease",
-        description: "Transparent rates in USD, LKR, EUR, AUD & JPY",
+        description: "Transparent rates in USD, LKR, EUR, GBP, AUD, JPY & more",
       },
     ],
   },
@@ -146,8 +146,12 @@ export const DEFAULT_SITE_CONTENT = {
     { code: "USD", symbol: "$", rate: 1, label: "USD ($)" },
     { code: "LKR", symbol: "Rs. ", rate: 300, label: "LKR (Rs.)" },
     { code: "EUR", symbol: "€", rate: 0.92, label: "EUR (€)" },
+    { code: "GBP", symbol: "£", rate: 0.79, label: "GBP (£)" },
     { code: "AUD", symbol: "A$", rate: 1.54, label: "AUD (A$)" },
     { code: "JPY", symbol: "¥", rate: 155, label: "JPY (¥)" },
+    { code: "INR", symbol: "₹", rate: 84, label: "INR (₹)" },
+    { code: "SGD", symbol: "S$", rate: 1.34, label: "SGD (S$)" },
+    { code: "AED", symbol: "AED ", rate: 3.67, label: "AED (د.إ)" },
   ],
 };
 

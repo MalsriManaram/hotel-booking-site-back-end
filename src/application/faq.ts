@@ -39,9 +39,9 @@ const DEFAULT_FAQS = [
   },
   {
     category: "Pricing & Promos",
-    question: "How do I switch currencies (USD, LKR, EUR, AUD, JPY)?",
+    question: "How do I switch currencies (USD, LKR, EUR, GBP, AUD, JPY, etc.)?",
     answer:
-      "Click the currency selector (Globe icon) in the top navigation bar at any time to switch displayed nightly rates and totals between USD ($), Sri Lankan Rupees (Rs.), Euro (€), Australian Dollars (A$), and Japanese Yen (¥).",
+      "Click the currency selector (Globe icon) in the top navigation bar at any time to switch displayed nightly rates and totals between USD ($), Sri Lankan Rupees (Rs.), Euro (€), British Pound (£), Australian Dollar (A$), Japanese Yen (¥), Indian Rupee (₹), Singapore Dollar (S$), and UAE Dirham (AED).",
     order: 5,
     isPublished: true,
   },

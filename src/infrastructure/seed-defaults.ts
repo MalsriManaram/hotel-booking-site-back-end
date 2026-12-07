@@ -1,6 +1,7 @@
 import "dotenv/config";
 import connectDB from "./db";
 import { ensureDefaultSiteContent } from "../application/site-content";
+import { DEFAULT_SITE_CONTENT } from "./schemas/SiteContent";
 import { getPlatformSettings } from "./schemas/PlatformSettings";
 import { ensureExistingHotelsPartnerReady } from "./seed-hotels";
 import { ensureDefaultFaqs } from "../application/faq";
@@ -16,6 +17,20 @@ async function run() {
   }
 
   const siteContent = await ensureDefaultSiteContent();
+
+  // Ensure all default currencies (USD, LKR, EUR, GBP, AUD, JPY, INR, SGD, AED) are present
+  const existingCodes = new Set(
+    (siteContent.exchangeRates || []).map((r: any) =>
+      String(r.code || "").toUpperCase()
+    )
+  );
+  const missingRates = DEFAULT_SITE_CONTENT.exchangeRates.filter(
+    (r) => !existingCodes.has(r.code.toUpperCase())
+  );
+  if (missingRates.length > 0) {
+    siteContent.exchangeRates.push(...missingRates);
+    await siteContent.save();
+  }
   const settings = await getPlatformSettings();
   await ensureDefaultFaqs();
   await ensureDefaultDestinations();
