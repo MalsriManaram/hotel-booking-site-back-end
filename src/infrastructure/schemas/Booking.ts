@@ -327,7 +327,20 @@ const bookingSchema = new mongoose.Schema(
       type: bankAccountSubSchema,
       default: null,
     },
+    refundReason: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+    refundRequestedAt: {
+      type: Date,
+      default: null,
+    },
     refundReference: {
+      type: String,
+      default: "",
+    },
+    refundProofImage: {
       type: String,
       default: "",
     },

@@ -5,6 +5,7 @@ import {
   rejectPaymentProofAdmin,
   getBookingsbyUserId,
   cancelBooking,
+  requestBookingRefund,
   deleteOldBookingUser,
   deleteOldBookingPartner,
   getBookingsbyHotelId,
@@ -42,6 +43,9 @@ bookingRouter
 bookingRouter
   .route("/:id/payment-proof")
   .post(validateObjectId("id"), isAuthenticated, submitPaymentProof);
+bookingRouter
+  .route("/:id/request-refund")
+  .post(validateObjectId("id"), isAuthenticated, requestBookingRefund);
 
 // Hotel Partner bookings route (strictly read-only & privacy-masked; old records can be hidden)
 bookingRouter

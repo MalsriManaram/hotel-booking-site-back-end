@@ -26,6 +26,9 @@ bookingRouter
 bookingRouter
     .route("/:id/payment-proof")
     .post((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, booking_1.submitPaymentProof);
+bookingRouter
+    .route("/:id/request-refund")
+    .post((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, booking_1.requestBookingRefund);
 // Hotel Partner bookings route (strictly read-only & privacy-masked; old records can be hidden)
 bookingRouter
     .route("/partner")

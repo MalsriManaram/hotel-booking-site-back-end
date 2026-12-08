@@ -708,6 +708,10 @@ export const cancelBooking = async (
       booking.paymentStatus === "Paid" ||
       booking.adminConfirmed === true ||
       ["Confirmed", "Checked_In", "Ongoing"].includes(booking.status);
+    const hasVerifiedBankSlipPayment =
+      (booking.paymentStatus === "Paid" || booking.adminConfirmed === true) &&
+      Boolean(String(booking.paymentProofImage || "").trim()) &&
+      parseMoney(booking.finalAmount ?? booking.payment) > 0;
 
     // Enforce 7-day pre-arrival cutoff for paid guest self-cancellations
     if (!adminAllowed && isPaidOrConfirmed) {
@@ -722,21 +726,24 @@ export const cancelBooking = async (
         );
       }
 
-      const bankName = String(refundBankDetails?.bankName || "").trim();
-      const accountName = String(refundBankDetails?.accountName || "").trim();
-      const accountNumber = String(refundBankDetails?.accountNumber || "").trim();
-      if (!bankName || !accountName || !accountNumber) {
-        throw new ValidationError(
-          "Please provide your Bank Name, Account Holder Name, and Account Number so StayLux Admin can process your bank refund."
-        );
-      }
+      // Only require refund bank details if the guest actually paid with a bank slip
+      if (hasVerifiedBankSlipPayment) {
+        const bankName = String(refundBankDetails?.bankName || "").trim();
+        const accountName = String(refundBankDetails?.accountName || "").trim();
+        const accountNumber = String(refundBankDetails?.accountNumber || "").trim();
+        if (!bankName || !accountName || !accountNumber) {
+          throw new ValidationError(
+            "Please provide your Bank Name, Account Holder Name, and Account Number so StayLux Admin can process your bank refund."
+          );
+        }
 
-      booking.refundBankDetails = {
-        bankName: bankName.slice(0, 120),
-        branchName: String(refundBankDetails?.branchName || "").trim().slice(0, 120),
-        accountName: accountName.slice(0, 120),
-        accountNumber: accountNumber.slice(0, 64),
-      };
+        booking.refundBankDetails = {
+          bankName: bankName.slice(0, 120),
+          branchName: String(refundBankDetails?.branchName || "").trim().slice(0, 120),
+          accountName: accountName.slice(0, 120),
+          accountNumber: accountNumber.slice(0, 64),
+        };
+      }
     }
 
     booking.status = "Canceled";
@@ -745,9 +752,18 @@ export const cancelBooking = async (
     booking.canceledBy = adminAllowed ? "admin" : "guest";
     booking.cancellationReason = String(reason || "").slice(0, 500);
 
-    if (isPaidOrConfirmed && booking.refundStatus !== "Refunded") {
+    if (hasVerifiedBankSlipPayment && booking.refundStatus !== "Refunded") {
       booking.refundStatus = "Refund_Pending";
-      booking.refundAmount = Number(booking.finalAmount || booking.payment || 0);
+      booking.refundAmount = parseMoney(booking.finalAmount ?? booking.payment);
+      booking.refundRequestedAt = new Date();
+      booking.refundReason = String(reason || "").trim().slice(0, 500);
+    } else if (!hasVerifiedBankSlipPayment) {
+      // Clear stale payment hold / resubmission state on unpaid cancellations
+      booking.paymentStatus = "Expired";
+      booking.paymentRejectionReason = "";
+      booking.paymentRejectedAt = null;
+      booking.refundStatus = "None";
+      booking.refundAmount = 0;
     }
 
     // Release promo redemption count if an unpaid hold is canceled before payment
@@ -908,6 +924,14 @@ export const updateBookingStatusAdmin = async (
       throw new NotFoundError("Booking not found");
     }
 
+    // Hard lock: Once a guest cancels their reservation, Admin cannot edit its Booking Status or Payment Status.
+    // (Admin may still process eligible refunds via PATCH /api/bookings/:id/refund or delete the record.)
+    if (booking.status === "Canceled" && booking.canceledBy === "guest") {
+      throw new ValidationError(
+        "This reservation was canceled by the guest. Booking status is locked and cannot be edited."
+      );
+    }
+
     // Allow Admin to manually attach a guest's WhatsApp bank transfer slip & reference
     if (paymentProofImage !== undefined && String(paymentProofImage).trim()) {
       const cleanedProof = String(paymentProofImage).trim();
@@ -1054,10 +1078,23 @@ export const updateBookingStatusAdmin = async (
       if (
         status === "Canceled" &&
         wasConfirmed &&
+        Boolean(String(booking.paymentProofImage || "").trim()) &&
+        parseMoney(booking.finalAmount ?? booking.payment) > 0 &&
         booking.refundStatus === "None"
       ) {
         booking.refundStatus = "Refund_Pending";
-        booking.refundAmount = Number(booking.finalAmount || booking.payment || 0);
+        booking.refundAmount = parseMoney(booking.finalAmount ?? booking.payment);
+        booking.refundRequestedAt = booking.refundRequestedAt || new Date();
+      } else if (
+        status === "Canceled" &&
+        !wasConfirmed &&
+        ["Awaiting_Bank_Transfer", "Proof_Submitted", "Resubmission_Required"].includes(
+          booking.paymentStatus
+        )
+      ) {
+        booking.paymentStatus = "Expired";
+        booking.paymentRejectionReason = "";
+        booking.paymentRejectedAt = null;
       }
     }
 
@@ -1170,6 +1207,168 @@ export const updateBookingStatusAdmin = async (
   }
 };
 
+export const requestBookingRefund = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const { id } = req.params;
+    const { refundBankDetails, reason = "" } = req.body || {};
+    const requesterId = (req as any)?.auth?.userId;
+
+    const booking: any = await Booking.findById(id).populate({
+      path: "hotelId",
+      model: "Hotel",
+    });
+    if (!booking) {
+      throw new NotFoundError("Booking not found");
+    }
+    if (booking.userId !== requesterId) {
+      throw new ForbiddenError("You can only request a refund for your own booking");
+    }
+    if (booking.refundStatus === "Refund_Pending") {
+      throw new ValidationError(
+        "A bank refund request is already pending for this booking."
+      );
+    }
+    if (booking.refundStatus === "Refunded") {
+      throw new ValidationError("This booking has already been refunded.");
+    }
+    if (["Checked_In", "Completed", "No_Show", "Expired"].includes(booking.status)) {
+      throw new ValidationError(
+        "Refunds cannot be requested for checked-in, completed, expired, or no-show bookings."
+      );
+    }
+
+    const paidAmount = parseMoney(booking.finalAmount ?? booking.payment);
+    const hasVerifiedBankSlipPayment =
+      (booking.paymentStatus === "Paid" || booking.adminConfirmed === true) &&
+      Boolean(String(booking.paymentProofImage || "").trim()) &&
+      paidAmount > 0;
+
+    if (!hasVerifiedBankSlipPayment) {
+      throw new ValidationError(
+        "Refunds can only be requested after your payment has been verified with a bank transfer slip."
+      );
+    }
+
+    const bankName = String(refundBankDetails?.bankName || "").trim();
+    const accountName = String(refundBankDetails?.accountName || "").trim();
+    const accountNumber = String(refundBankDetails?.accountNumber || "").trim();
+    if (!bankName || !accountName || !accountNumber) {
+      throw new ValidationError(
+        "Please provide your Bank Name, Account Holder Name, and Account Number so StayLux Admin can transfer your refund."
+      );
+    }
+
+    const settings = await getCachedPlatformSettings();
+    const freeDays = Math.max(0, Number(settings.freeCancellationDays ?? 7));
+    const wasAlreadyCanceled = booking.status === "Canceled";
+
+    // If booking is still active (Confirmed / Ongoing), enforce the 7-day pre-arrival cutoff & cancel it
+    if (!wasAlreadyCanceled) {
+      const arrivalMs = new Date(booking.arrivalDate).getTime();
+      const daysUntilArrival = (arrivalMs - Date.now()) / 86_400_000;
+      if (daysUntilArrival < freeDays) {
+        throw new ValidationError(
+          `Refunds can only be requested at least ${freeDays} days before check-in. Bookings within ${freeDays} days of arrival are non-refundable.`
+        );
+      }
+      booking.status = "Canceled";
+      booking.canceledBy = "guest";
+      booking.adminConfirmed = false;
+      booking.cancellationReason =
+        String(reason || "").trim().slice(0, 500) ||
+        "Canceled by guest with refund request";
+    }
+
+    const cleanReason = String(reason || "").trim().slice(0, 500);
+    booking.payoutStatus = "Voided";
+    booking.refundStatus = "Refund_Pending";
+    booking.refundAmount = paidAmount;
+    booking.refundRequestedAt = new Date();
+    booking.refundReason = cleanReason;
+    booking.refundBankDetails = {
+      bankName: bankName.slice(0, 120),
+      branchName: String(refundBankDetails?.branchName || "").trim().slice(0, 120),
+      accountName: accountName.slice(0, 120),
+      accountNumber: accountNumber.slice(0, 64),
+    };
+
+    syncCommissionStatusForBooking(booking);
+    await booking.save();
+
+    const hotelObj: any = booking.hotelId;
+    const adminChannels = await getAdminContactChannels();
+
+    // 1. Email Guest confirming refund request queued
+    sendBookingEmail({
+      to: booking.email,
+      subject: `Refund Request Received (${booking.bookingRef || booking._id})`,
+      heading: "Your Bank Refund Request Has Been Submitted",
+      bookingRef: booking.bookingRef || String(booking._id),
+      hotelName: hotelObj?.name || "StayLux Property",
+      roomName: booking.roomName || booking.roomType,
+      roomsCount: booking.roomsCount || 1,
+      arrivalDate: new Date(booking.arrivalDate),
+      departureDate: new Date(booking.departureDate),
+      totalPrice: booking.refundAmount,
+      priceLabel: "Requested Refund Amount",
+      statusLabel: "Canceled — Bank Refund Pending Admin Processing",
+      extraNote: `Your refund of $${booking.refundAmount} USD to ${booking.refundBankDetails.bankName} (${booking.refundBankDetails.accountNumber}) has been queued for StayLux Admin review (3–5 business days).`,
+    }).catch((err) =>
+      logger.warn("Guest refund request email skipped:", err?.message ?? err)
+    );
+
+    // 2. If rooms were just released, notify Hotel Partner
+    if (!wasAlreadyCanceled && hotelObj?.contactEmail) {
+      sendBookingEmail({
+        to: hotelObj.contactEmail,
+        subject: `StayLux Booking Canceled (${booking.bookingRef}) — Rooms Released`,
+        heading: "Guest Reservation Canceled — Inventory Released",
+        bookingRef: booking.bookingRef || String(booking._id),
+        hotelName: hotelObj.name || "StayLux Property",
+        roomName: booking.roomName || booking.roomType,
+        roomsCount: booking.roomsCount || 1,
+        arrivalDate: new Date(booking.arrivalDate),
+        departureDate: new Date(booking.departureDate),
+        totalPrice: booking.hotelNetAmount || 0,
+        priceLabel: "Voided Hotel Net Payout",
+        statusLabel: "Canceled — Rooms Automatically Restored to Live Availability",
+        extraNote: `Guest: ${booking.firstName} ${booking.lastName}. Your ${booking.roomsCount || 1} room(s) have been automatically released back into StayLux availability.`,
+      }).catch(() => {});
+    }
+
+    // 3. Alert StayLux Admin immediately
+    sendBookingEmail({
+      to: adminChannels.adminEmail,
+      subject: `Bank Refund Requested (${booking.bookingRef}) — $${booking.refundAmount} USD`,
+      heading: "Action Required: Guest Bank Refund Requested",
+      bookingRef: booking.bookingRef || String(booking._id),
+      hotelName: hotelObj?.name || "StayLux Property",
+      roomName: booking.roomName || booking.roomType,
+      roomsCount: booking.roomsCount || 1,
+      arrivalDate: new Date(booking.arrivalDate),
+      departureDate: new Date(booking.departureDate),
+      totalPrice: booking.refundAmount,
+      priceLabel: "Refund Payable",
+      statusLabel: "Refund Pending",
+      extraNote: `Guest ${booking.firstName} ${booking.lastName} requested a bank refund to ${booking.refundBankDetails.bankName} (${booking.refundBankDetails.accountName} / ${booking.refundBankDetails.accountNumber}).${
+        cleanReason ? ` Reason: ${cleanReason}` : ""
+      } Review & mark refunded in StayLux Admin Panel.`,
+    }).catch(() => {});
+
+    res.status(200).json({
+      message:
+        "Refund request submitted! StayLux Admin has received your bank details and will process your transfer within 3–5 business days.",
+      booking,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const markBookingRefundedAdmin = async (
   req: Request,
   res: Response,
@@ -1180,6 +1379,16 @@ export const markBookingRefundedAdmin = async (
     const refundReference = String(
       req.body?.refundReference || `REF-${Date.now()}`
     ).trim().slice(0, 120);
+    const refundProofImage = String(req.body?.refundProofImage || "").trim();
+
+    if (
+      refundProofImage &&
+      !/^(?:https?:\/\/|data:image\/(?:png|jpe?g|webp|gif|avif);base64,)/i.test(
+        refundProofImage
+      )
+    ) {
+      throw new ValidationError("Invalid refund proof slip image format");
+    }
 
     const booking: any = await Booking.findById(id).populate({
       path: "hotelId",
@@ -1190,14 +1399,26 @@ export const markBookingRefundedAdmin = async (
       throw new NotFoundError("Booking not found");
     }
 
+    const refundableAmt = parseMoney(
+      booking.refundAmount || booking.finalAmount || booking.payment
+    );
+    if (!String(booking.paymentProofImage || "").trim() || refundableAmt <= 0) {
+      throw new ValidationError(
+        "Refunds can only be processed for reservations paid with a verified bank transfer slip."
+      );
+    }
+
     booking.refundStatus = "Refunded";
     booking.paymentStatus = "Refunded";
     booking.refundReference = refundReference;
+    if (refundProofImage) {
+      booking.refundProofImage = refundProofImage;
+    }
     booking.refundedAt = new Date();
     booking.adminConfirmed = false;
     booking.payoutStatus = "Voided";
     if (!booking.refundAmount) {
-      booking.refundAmount = Number(booking.finalAmount || booking.payment || 0);
+      booking.refundAmount = refundableAmt;
     }
     await booking.save();
 
@@ -1214,8 +1435,9 @@ export const markBookingRefundedAdmin = async (
       totalPrice: booking.refundAmount,
       priceLabel: "Refunded Amount",
       statusLabel: `Refunded (Transfer Ref: ${refundReference})`,
-      extraNote:
-        "The bank refund has been transferred to your provided bank account. Please allow 1–2 business days for your bank to post the funds.",
+      extraNote: refundProofImage
+        ? "The bank refund has been transferred to your provided bank account, and the transfer proof slip is now available in My Bookings. Please allow 1–2 business days for your bank to post the funds."
+        : "The bank refund has been transferred to your provided bank account. Please allow 1–2 business days for your bank to post the funds.",
     }).catch((err) =>
       logger.warn("Guest refund email skipped:", err?.message ?? err)
     );
