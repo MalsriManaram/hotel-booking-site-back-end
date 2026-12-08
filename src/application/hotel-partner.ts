@@ -12,10 +12,18 @@ import RoomBlock from "../infrastructure/schemas/RoomBlock";
 import NotFoundError from "../domain/errors/not-found-error";
 import ValidationError from "../domain/errors/validation-error";
 import ForbiddenError from "../domain/errors/forbidden-error";
-import { CreateHotelDTO, UpdateHotelDTO } from "../domain/dtos/hotel";
+import {
+  CreateHotelDTO,
+  SubmitRoomChangesDTO,
+  UpdateHotelDTO,
+} from "../domain/dtos/hotel";
 import { removeHotelVector, upsertHotelVector } from "./embedding";
 import { invalidateHotelFiltersCache } from "./hotel-filters";
-import { syncBookingLifecycleStatuses } from "./booking-helpers";
+import {
+  getAdminContactChannels,
+  sendBookingEmail,
+  syncBookingLifecycleStatuses,
+} from "./booking-helpers";
 import logger from "../infrastructure/logger";
 
 export const getPartnerHotels = async (
@@ -49,12 +57,15 @@ export const createPartnerHotel = async (
     }
 
     const data = parsed.data;
+    const roomMode: "categories" | "rooms_only" =
+      data.roomOrganizationMode === "rooms_only" ? "rooms_only" : "categories";
 
     const roomTypes = normalizeRoomTypes(
       data.roomTypes && data.roomTypes.length > 0
         ? data.roomTypes
         : buildDefaultRoomTypes(data.price || 100),
-      data.price || 100
+      data.price || 100,
+      roomMode
     );
 
     const derivedBasePrice =
@@ -87,6 +98,7 @@ export const createPartnerHotel = async (
       price: derivedBasePrice,
       description: data.description,
       amenities: Array.isArray(data.amenities) ? data.amenities : [],
+      roomOrganizationMode: roomMode,
       roomTypes,
       policies: data.policies,
       coordinates: data.coordinates ?? undefined,
@@ -141,10 +153,18 @@ export const updatePartnerHotel = async (
     delete updatePayload.approvalStatus;
     delete updatePayload.ownerId;
 
+    const nextMode: "categories" | "rooms_only" =
+      updatePayload.roomOrganizationMode === "rooms_only" ||
+      (updatePayload.roomOrganizationMode === undefined &&
+        (existing as any).roomOrganizationMode === "rooms_only")
+        ? "rooms_only"
+        : "categories";
+
     if (updatePayload.roomTypes && updatePayload.roomTypes.length > 0) {
       updatePayload.roomTypes = normalizeRoomTypes(
         updatePayload.roomTypes,
-        existing.price || 100
+        existing.price || 100,
+        nextMode
       );
       const minRoomPrice = Math.min(
         ...updatePayload.roomTypes
@@ -183,6 +203,134 @@ export const updatePartnerHotel = async (
     res.status(200).json({
       ...normalizeHotelDoc(updated, { includePrivateContact: true }),
       verificationRequired: true,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const submitPartnerRoomChanges = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const hotelId = req.params.id;
+    const userId = (req as any)?.auth?.userId;
+    const existing: any = await Hotel.findById(hotelId);
+    if (!existing) {
+      throw new NotFoundError("Hotel not found");
+    }
+    if (existing.ownerId !== userId) {
+      throw new ForbiddenError(
+        "You can only edit room categories and rooms for your own properties"
+      );
+    }
+
+    const parsed = SubmitRoomChangesDTO.safeParse(req.body);
+    if (!parsed.success) {
+      throw new ValidationError(
+        parsed.error.errors
+          .map((e) => `${e.path.join(".")}: ${e.message}`)
+          .join(", ")
+      );
+    }
+
+    const mode: "categories" | "rooms_only" =
+      parsed.data.roomOrganizationMode === "rooms_only"
+        ? "rooms_only"
+        : "categories";
+    const normalizedRooms = normalizeRoomTypes(
+      parsed.data.roomTypes,
+      existing.price || 100,
+      mode
+    );
+
+    // If the hotel itself is still pending/rejected initial approval, update directly so Admin reviews the full property at once.
+    // If the hotel is already approved & live, stage the room/category edits in pendingRoomChanges so the live listing stays bookable until Admin approves.
+    if (existing.approvalStatus !== "approved") {
+      existing.roomOrganizationMode = mode;
+      existing.roomTypes = normalizedRooms;
+      const minRoomPrice = Math.min(
+        ...normalizedRooms
+          .map((r: any) => Number(r.price) || 0)
+          .filter((p: number) => p > 0)
+      );
+      if (minRoomPrice > 0) {
+        existing.price = minRoomPrice;
+      }
+      existing.approvalStatus = "pending";
+      existing.pendingRoomChanges = {
+        status: "none",
+        roomOrganizationMode: mode,
+        roomTypes: [],
+        note: "",
+        rejectionReason: "",
+        submittedAt: null,
+        submittedBy: null,
+        reviewedAt: null,
+        reviewedBy: null,
+      };
+      await existing.save();
+
+      res.status(200).json({
+        message:
+          "Rooms updated and included in your pending property submission for Admin approval.",
+        hotel: normalizeHotelDoc(existing, { includePrivateContact: true }),
+      });
+      return;
+    }
+
+    existing.pendingRoomChanges = {
+      status: "pending",
+      roomOrganizationMode: mode,
+      roomTypes: normalizedRooms,
+      note: parsed.data.note || "",
+      rejectionReason: "",
+      submittedAt: new Date(),
+      submittedBy: userId,
+      reviewedAt: null,
+      reviewedBy: null,
+    };
+    await existing.save();
+
+    const adminChannels = await getAdminContactChannels();
+    sendBookingEmail({
+      to: adminChannels.adminEmail,
+      subject: `Room & Category Update Request — ${existing.name}`,
+      heading: "Hotel Partner Submitted Room / Category Changes for Approval",
+      bookingRef: `ROOMS-${String(existing._id).slice(-6).toUpperCase()}`,
+      hotelName: existing.name,
+      roomName:
+        mode === "rooms_only"
+          ? `Rooms Only (${normalizedRooms.length} named room${
+              normalizedRooms.length > 1 ? "s" : ""
+            })`
+          : `Categorized Rooms (${normalizedRooms.length} categor${
+              normalizedRooms.length > 1 ? "ies" : "y"
+            })`,
+      roomsCount: normalizedRooms.reduce(
+        (sum: number, r: any) => sum + (Number(r.totalRooms) || 0),
+        0
+      ),
+      arrivalDate: new Date(),
+      departureDate: new Date(),
+      totalPrice: Math.min(
+        ...normalizedRooms
+          .map((r: any) => Number(r.price) || 0)
+          .filter((p: number) => p > 0)
+      ) || existing.price || 0,
+      priceLabel: "Lowest Proposed Rate",
+      statusLabel: "Pending Admin Approval",
+      extraNote: parsed.data.note
+        ? `Partner Note: ${parsed.data.note} — Review and approve or reject in Admin Console → Properties.`
+        : "Review the side-by-side room/category changes in Admin Console → Properties.",
+    }).catch(() => {});
+
+    res.status(200).json({
+      message:
+        "Room & category changes submitted for StayLux Admin approval! Your current live rooms stay active until approved.",
+      hotel: normalizeHotelDoc(existing, { includePrivateContact: true }),
     });
   } catch (error) {
     next(error);

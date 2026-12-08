@@ -5,6 +5,7 @@ import {
   deleteReview,
   getPartnerReviews,
   replyToReview,
+  deleteReviewReply,
 } from "../application/review";
 import { isAuthenticated } from "./middlewares/authentication-middleware";
 import { isHotelPartner } from "./middlewares/authorization-middleware";
@@ -30,6 +31,12 @@ reviewRouter
     isAuthenticated,
     isHotelPartner,
     replyToReview
+  )
+  .delete(
+    validateObjectId("id"),
+    isAuthenticated,
+    isHotelPartner,
+    deleteReviewReply
   );
 reviewRouter
   .route("/:id")

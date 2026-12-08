@@ -10,6 +10,7 @@ import {
   getClerkPartnerUsers,
   reviewPartnerApplication,
   revokePartnerAccess,
+  deletePartnerApplicationAdmin,
   deleteMyPartnerProfile,
 } from "../application/partner";
 import { isAuthenticated } from "./middlewares/authentication-middleware";
@@ -55,5 +56,13 @@ partnerRouter
 partnerRouter
   .route("/admin/:id/revoke")
   .patch(validateObjectId("id"), isAuthenticated, isAdmin, revokePartnerAccess);
+partnerRouter
+  .route("/admin/:id")
+  .delete(
+    validateObjectId("id"),
+    isAuthenticated,
+    isAdmin,
+    deletePartnerApplicationAdmin
+  );
 
 export default partnerRouter;

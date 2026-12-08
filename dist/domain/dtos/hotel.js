@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.UpdateHotelDTO = exports.CreateHotelDTO = exports.HotelCoordinatesDTO = exports.HotelPoliciesDTO = exports.RoomTypeDTO = void 0;
+exports.UpdateHotelDTO = exports.CreateHotelDTO = exports.HotelCoordinatesDTO = exports.HotelPoliciesDTO = exports.SubmitRoomChangesDTO = exports.RoomTypeDTO = void 0;
 const zod_1 = require("zod");
 const SAFE_IMAGE_URL_RE = /^(?:https?:\/\/|\/assets\/|data:image\/(?:png|jpe?g|webp|gif|avif);base64,)/i;
 const SafeImageUrl = zod_1.z
@@ -10,25 +10,24 @@ const SafeImageUrl = zod_1.z
     .refine((val) => SAFE_IMAGE_URL_RE.test(val), "Image must be an https://, http://, /assets/, or base64 data:image URL");
 exports.RoomTypeDTO = zod_1.z.object({
     roomKey: zod_1.z.string().max(64).optional(),
-    type: zod_1.z
-        .enum([
-        "single",
-        "double",
-        "twin",
-        "deluxe",
-        "suite",
-        "family",
-        "villa",
-        "custom",
-    ])
-        .default("custom"),
-    name: zod_1.z.string().min(1, "Room name is required"),
+    type: zod_1.z.string().trim().max(60).optional().default("custom"),
+    categoryLabel: zod_1.z.string().trim().max(80).optional().default(""),
+    name: zod_1.z.string().trim().min(1, "Room name is required"),
     description: zod_1.z.string().max(300).optional().default(""),
     price: zod_1.z.coerce.number().min(1, "Room price must be at least $1"),
     capacityAdults: zod_1.z.coerce.number().min(1).default(2),
     capacityChildren: zod_1.z.coerce.number().min(0).default(1),
-    totalRooms: zod_1.z.coerce.number().min(0).default(4),
+    totalRooms: zod_1.z.coerce.number().min(0).default(1),
     isActive: zod_1.z.boolean().optional().default(true),
+});
+exports.SubmitRoomChangesDTO = zod_1.z.object({
+    roomOrganizationMode: zod_1.z
+        .enum(["categories", "rooms_only"])
+        .default("categories"),
+    roomTypes: zod_1.z
+        .array(exports.RoomTypeDTO)
+        .min(1, "Add at least one room or room category"),
+    note: zod_1.z.string().trim().max(400).optional().default(""),
 });
 exports.HotelPoliciesDTO = zod_1.z.object({
     checkIn: zod_1.z.string().default("14:00"),
@@ -50,9 +49,13 @@ exports.CreateHotelDTO = zod_1.z.object({
     price: zod_1.z.coerce.number().min(1).optional(),
     description: zod_1.z.string().min(5, "Description must be at least 5 characters"),
     amenities: zod_1.z.array(zod_1.z.string()).optional(),
+    roomOrganizationMode: zod_1.z
+        .enum(["categories", "rooms_only"])
+        .optional()
+        .default("categories"),
     roomTypes: zod_1.z
         .array(exports.RoomTypeDTO)
-        .min(1, "Add at least one room category")
+        .min(1, "Add at least one room or room category")
         .optional(),
     policies: exports.HotelPoliciesDTO.optional(),
     coordinates: exports.HotelCoordinatesDTO,

@@ -200,7 +200,7 @@ export const getPartnerHotelInventory = async (
   try {
     const hotelId = req.params.id;
     const hotelDoc = await assertCanManageHotel(req, hotelId);
-    const hotel = normalizeHotelDoc(hotelDoc);
+    const hotel = normalizeHotelDoc(hotelDoc, { includePrivateContact: true });
     const roomTypes = hotel.roomTypes || [];
 
     const days = Math.min(90, Math.max(7, Number(req.query.days) || 21));
@@ -252,6 +252,8 @@ export const getPartnerHotelInventory = async (
     res.status(200).json({
       hotelId,
       hotelName: hotel.name,
+      roomOrganizationMode: hotel.roomOrganizationMode || "categories",
+      pendingRoomChanges: hotel.pendingRoomChanges || null,
       roomTypes,
       calendar,
       blocks: upcomingBlocks.length ? upcomingBlocks : blocks,
@@ -266,18 +268,8 @@ const UpdateRoomInventoryDTO = z.object({
     .array(
       z.object({
         roomKey: z.string().optional(),
-        type: z
-          .enum([
-            "single",
-            "double",
-            "twin",
-            "deluxe",
-            "suite",
-            "family",
-            "villa",
-            "custom",
-          ])
-          .default("custom"),
+        type: z.string().trim().max(60).optional().default("custom"),
+        categoryLabel: z.string().trim().max(80).optional().default(""),
         name: z.string().min(1),
         description: z.string().optional().default(""),
         price: z.coerce.number().min(1),
@@ -287,7 +279,7 @@ const UpdateRoomInventoryDTO = z.object({
         isActive: z.boolean().optional().default(true),
       })
     )
-    .min(1, "At least one room category is required"),
+    .min(1, "At least one room is required"),
 });
 
 export const updatePartnerRoomInventory = async (
@@ -297,7 +289,7 @@ export const updatePartnerRoomInventory = async (
 ) => {
   try {
     const hotelId = req.params.id;
-    const hotelDoc = await assertCanManageHotel(req, hotelId);
+    const hotelDoc: any = await assertCanManageHotel(req, hotelId);
 
     const parsed = UpdateRoomInventoryDTO.safeParse(req.body);
     if (!parsed.success) {
@@ -306,7 +298,44 @@ export const updatePartnerRoomInventory = async (
       );
     }
 
-    const normalized = normalizeRoomTypes(parsed.data.roomTypes, hotelDoc.price);
+    const mode: "categories" | "rooms_only" =
+      hotelDoc.roomOrganizationMode === "rooms_only"
+        ? "rooms_only"
+        : "categories";
+
+    // Instant availability endpoint updates only room counts (totalRooms) & active/paused status
+    // on existing approved rooms so room names, categories, and pricing still go through Admin approval.
+    const isAdminReq = await checkIsAdminRequest(req);
+    const existingRooms = Array.isArray(hotelDoc.roomTypes)
+      ? hotelDoc.roomTypes
+      : [];
+
+    let nextRooms: any[];
+    if (isAdminReq || existingRooms.length === 0) {
+      nextRooms = normalizeRoomTypes(parsed.data.roomTypes, hotelDoc.price, mode);
+    } else {
+      const incomingByKey = new Map(
+        parsed.data.roomTypes.map((r) => [
+          String(r.roomKey || r.name || "").toLowerCase(),
+          r,
+        ])
+      );
+      nextRooms = existingRooms.map((existing: any) => {
+        const match =
+          incomingByKey.get(String(existing.roomKey || "").toLowerCase()) ||
+          incomingByKey.get(String(existing.name || "").toLowerCase());
+        if (!match) return existing;
+        return {
+          ...(typeof existing.toObject === "function"
+            ? existing.toObject()
+            : existing),
+          totalRooms: Math.max(0, Number(match.totalRooms) || 0),
+          isActive: match.isActive !== false,
+        };
+      });
+    }
+
+    const normalized = normalizeRoomTypes(nextRooms, hotelDoc.price, mode);
     const activePrices = normalized
       .filter((r) => r.isActive && r.price > 0)
       .map((r) => r.price);
@@ -328,7 +357,7 @@ export const updatePartnerRoomInventory = async (
     }
 
     res.status(200).json({
-      message: "Room inventory updated",
+      message: "Room availability updated instantly",
       hotel: normalizeHotelDoc(hotelDoc, { includePrivateContact: true }),
     });
   } catch (error) {

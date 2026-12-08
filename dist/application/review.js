@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.replyToReview = exports.getPartnerReviews = exports.deleteReview = exports.upsertReview = exports.getReviewsByHotel = void 0;
+exports.deleteReviewReply = exports.replyToReview = exports.getPartnerReviews = exports.deleteReview = exports.upsertReview = exports.getReviewsByHotel = void 0;
 const zod_1 = require("zod");
 const Review_1 = __importDefault(require("../infrastructure/schemas/Review"));
 const Hotel_1 = __importDefault(require("../infrastructure/schemas/Hotel"));
@@ -316,3 +316,32 @@ const replyToReview = async (req, res, next) => {
     }
 };
 exports.replyToReview = replyToReview;
+const deleteReviewReply = async (req, res, next) => {
+    try {
+        const { id } = req.params;
+        const userId = req?.auth?.userId;
+        const adminAllowed = await (0, authorization_middleware_1.checkIsAdminRequest)(req);
+        const review = await Review_1.default.findById(id).populate({
+            path: "hotelId",
+            model: "Hotel",
+            select: "ownerId name",
+        });
+        if (!review) {
+            throw new not_found_error_1.default("Review not found");
+        }
+        if (!adminAllowed && review.hotelId?.ownerId !== userId) {
+            throw new forbidden_error_1.default("You can only remove replies for your own hotels");
+        }
+        review.hotelReply = {
+            text: "",
+            repliedAt: null,
+            repliedBy: null,
+        };
+        await review.save();
+        res.status(200).json({ message: "Management reply removed", review });
+    }
+    catch (error) {
+        next(error);
+    }
+};
+exports.deleteReviewReply = deleteReviewReply;

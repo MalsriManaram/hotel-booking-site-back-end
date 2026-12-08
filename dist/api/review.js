@@ -22,7 +22,8 @@ reviewRouter
     .post(reviewSubmitLimiter, authentication_middleware_1.isAuthenticated, review_1.upsertReview);
 reviewRouter
     .route("/:id/reply")
-    .patch((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isHotelPartner, review_1.replyToReview);
+    .patch((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isHotelPartner, review_1.replyToReview)
+    .delete((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isHotelPartner, review_1.deleteReviewReply);
 reviewRouter
     .route("/:id")
     .delete((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, review_1.deleteReview);

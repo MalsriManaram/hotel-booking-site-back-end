@@ -26,10 +26,13 @@ bookingRouter
 bookingRouter
     .route("/:id/payment-proof")
     .post((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, booking_1.submitPaymentProof);
-// Hotel Partner bookings route (strictly read-only & privacy-masked)
+// Hotel Partner bookings route (strictly read-only & privacy-masked; old records can be hidden)
 bookingRouter
     .route("/partner")
     .get(authentication_middleware_1.isAuthenticated, authorization_middleware_1.isHotelPartner, booking_1.getPartnerBookings);
+bookingRouter
+    .route("/partner/:id")
+    .delete((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isHotelPartner, booking_1.deleteOldBookingPartner);
 bookingRouter
     .route("/hotels/:id")
     .get((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, booking_1.getBookingsbyHotelId);

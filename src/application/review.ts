@@ -374,3 +374,40 @@ export const replyToReview = async (
     next(error);
   }
 };
+
+export const deleteReviewReply = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const { id } = req.params;
+    const userId = (req as any)?.auth?.userId;
+    const adminAllowed = await checkIsAdminRequest(req);
+
+    const review: any = await Review.findById(id).populate({
+      path: "hotelId",
+      model: "Hotel",
+      select: "ownerId name",
+    });
+    if (!review) {
+      throw new NotFoundError("Review not found");
+    }
+    if (!adminAllowed && review.hotelId?.ownerId !== userId) {
+      throw new ForbiddenError(
+        "You can only remove replies for your own hotels"
+      );
+    }
+
+    review.hotelReply = {
+      text: "",
+      repliedAt: null,
+      repliedBy: null,
+    };
+    await review.save();
+
+    res.status(200).json({ message: "Management reply removed", review });
+  } catch (error) {
+    next(error);
+  }
+};

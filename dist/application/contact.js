@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.updateContactStatus = exports.getAllContacts = exports.createContact = void 0;
+exports.deleteContactAdmin = exports.updateContactStatus = exports.getAllContacts = exports.createContact = void 0;
 exports.escapeHtml = escapeHtml;
 exports.getMailTransporter = getMailTransporter;
 const Contact_1 = __importDefault(require("../infrastructure/schemas/Contact"));
@@ -168,3 +168,20 @@ const updateContactStatus = async (req, res, next) => {
     }
 };
 exports.updateContactStatus = updateContactStatus;
+const deleteContactAdmin = async (req, res, next) => {
+    try {
+        const { id } = req.params;
+        const deleted = await Contact_1.default.findByIdAndDelete(id);
+        if (!deleted) {
+            throw new not_found_error_1.default("Contact message not found");
+        }
+        res.status(200).json({
+            message: "Contact inquiry deleted",
+            contactId: String(deleted._id),
+        });
+    }
+    catch (error) {
+        next(error);
+    }
+};
+exports.deleteContactAdmin = deleteContactAdmin;

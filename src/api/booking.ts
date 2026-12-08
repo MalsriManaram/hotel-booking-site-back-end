@@ -6,6 +6,7 @@ import {
   getBookingsbyUserId,
   cancelBooking,
   deleteOldBookingUser,
+  deleteOldBookingPartner,
   getBookingsbyHotelId,
   getAllBookings,
   getPartnerBookings,
@@ -42,10 +43,18 @@ bookingRouter
   .route("/:id/payment-proof")
   .post(validateObjectId("id"), isAuthenticated, submitPaymentProof);
 
-// Hotel Partner bookings route (strictly read-only & privacy-masked)
+// Hotel Partner bookings route (strictly read-only & privacy-masked; old records can be hidden)
 bookingRouter
   .route("/partner")
   .get(isAuthenticated, isHotelPartner, getPartnerBookings);
+bookingRouter
+  .route("/partner/:id")
+  .delete(
+    validateObjectId("id"),
+    isAuthenticated,
+    isHotelPartner,
+    deleteOldBookingPartner
+  );
 
 bookingRouter
   .route("/hotels/:id")

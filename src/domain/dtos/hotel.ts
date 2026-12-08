@@ -12,25 +12,25 @@ const SafeImageUrl = z
 
 export const RoomTypeDTO = z.object({
   roomKey: z.string().max(64).optional(),
-  type: z
-    .enum([
-      "single",
-      "double",
-      "twin",
-      "deluxe",
-      "suite",
-      "family",
-      "villa",
-      "custom",
-    ])
-    .default("custom"),
-  name: z.string().min(1, "Room name is required"),
+  type: z.string().trim().max(60).optional().default("custom"),
+  categoryLabel: z.string().trim().max(80).optional().default(""),
+  name: z.string().trim().min(1, "Room name is required"),
   description: z.string().max(300).optional().default(""),
   price: z.coerce.number().min(1, "Room price must be at least $1"),
   capacityAdults: z.coerce.number().min(1).default(2),
   capacityChildren: z.coerce.number().min(0).default(1),
-  totalRooms: z.coerce.number().min(0).default(4),
+  totalRooms: z.coerce.number().min(0).default(1),
   isActive: z.boolean().optional().default(true),
+});
+
+export const SubmitRoomChangesDTO = z.object({
+  roomOrganizationMode: z
+    .enum(["categories", "rooms_only"])
+    .default("categories"),
+  roomTypes: z
+    .array(RoomTypeDTO)
+    .min(1, "Add at least one room or room category"),
+  note: z.string().trim().max(400).optional().default(""),
 });
 
 export const HotelPoliciesDTO = z.object({
@@ -55,9 +55,13 @@ export const CreateHotelDTO = z.object({
   price: z.coerce.number().min(1).optional(),
   description: z.string().min(5, "Description must be at least 5 characters"),
   amenities: z.array(z.string()).optional(),
+  roomOrganizationMode: z
+    .enum(["categories", "rooms_only"])
+    .optional()
+    .default("categories"),
   roomTypes: z
     .array(RoomTypeDTO)
-    .min(1, "Add at least one room category")
+    .min(1, "Add at least one room or room category")
     .optional(),
   policies: HotelPoliciesDTO.optional(),
   coordinates: HotelCoordinatesDTO,

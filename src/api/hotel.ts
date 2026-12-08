@@ -7,6 +7,7 @@ import {
   deleteHotel,
   updateHotel,
   updateHotelApproval,
+  reviewHotelRoomChangesAdmin,
   getHotelLocations,
   getHotelAvailability,
   getAdminDashboardStats,
@@ -15,6 +16,7 @@ import {
   getPartnerHotels,
   createPartnerHotel,
   updatePartnerHotel,
+  submitPartnerRoomChanges,
   deletePartnerHotel,
   togglePartnerHotelListing,
   getPartnerDashboardStats,
@@ -89,6 +91,14 @@ hotelsRouter
     updatePartnerRoomInventory
   );
 hotelsRouter
+  .route("/partner/:id/room-changes")
+  .post(
+    validateObjectId("id"),
+    isAuthenticated,
+    isHotelPartner,
+    submitPartnerRoomChanges
+  );
+hotelsRouter
   .route("/partner/:id/blocks")
   .post(
     validateObjectId("id"),
@@ -130,6 +140,14 @@ hotelsRouter
 hotelsRouter
   .route("/:id/approval")
   .patch(validateObjectId("id"), isAuthenticated, isAdmin, updateHotelApproval);
+hotelsRouter
+  .route("/:id/room-changes/review")
+  .patch(
+    validateObjectId("id"),
+    isAuthenticated,
+    isAdmin,
+    reviewHotelRoomChangesAdmin
+  );
 
 hotelsRouter
   .route("/:id")

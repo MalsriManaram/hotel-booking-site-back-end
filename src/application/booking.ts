@@ -605,7 +605,10 @@ export const getPartnerBookings = async (
     await syncBookingLifecycleStatuses({ hotelId: { $in: hotelIds } });
 
     const [bookings, adminChannels] = await Promise.all([
-      Booking.find({ hotelId: { $in: hotelIds } })
+      Booking.find({
+        hotelId: { $in: hotelIds },
+        hiddenByPartner: { $ne: true },
+      })
         .populate({ path: "hotelId", model: "Hotel", select: "name location image" })
         .sort({ createdAt: -1 }),
       getAdminContactChannels(),
@@ -1262,6 +1265,58 @@ export const deleteOldBookingUser = async (
 
     res.status(200).json({
       message: `Removed old booking ${booking.bookingRef || id} from your history.`,
+      bookingId: String(booking._id),
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const deleteOldBookingPartner = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const { id } = req.params;
+    const userId = (req as any)?.auth?.userId;
+
+    const booking: any = await Booking.findById(id).populate({
+      path: "hotelId",
+      model: "Hotel",
+      select: "ownerId name",
+    });
+    if (!booking) {
+      throw new NotFoundError("Booking not found");
+    }
+    if (!booking.hotelId || booking.hotelId.ownerId !== userId) {
+      throw new ForbiddenError(
+        "You can only remove old records belonging to your own properties."
+      );
+    }
+
+    const isOldStatus = ["Completed", "Canceled", "Expired", "No_Show"].includes(
+      booking.status
+    );
+    if (!isOldStatus) {
+      throw new ValidationError(
+        "Active or upcoming reservations cannot be removed."
+      );
+    }
+
+    if (
+      ["Escrow_Held", "Payable", "Overdue"].includes(booking.payoutStatus)
+    ) {
+      throw new ValidationError(
+        "This booking still has an unsettled net payout and cannot be removed until settled."
+      );
+    }
+
+    booking.hiddenByPartner = true;
+    await booking.save();
+
+    res.status(200).json({
+      message: `Removed old booking ${booking.bookingRef || id} from your Partner Portal.`,
       bookingId: String(booking._id),
     });
   } catch (error) {

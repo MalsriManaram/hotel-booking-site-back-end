@@ -50,6 +50,9 @@ hotelsRouter
     .route("/partner/:id/rooms")
     .patch((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isHotelPartner, availability_1.updatePartnerRoomInventory);
 hotelsRouter
+    .route("/partner/:id/room-changes")
+    .post((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isHotelPartner, hotel_partner_1.submitPartnerRoomChanges);
+hotelsRouter
     .route("/partner/:id/blocks")
     .post((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isHotelPartner, availability_1.createRoomBlock);
 hotelsRouter
@@ -69,6 +72,9 @@ hotelsRouter
 hotelsRouter
     .route("/:id/approval")
     .patch((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, hotel_1.updateHotelApproval);
+hotelsRouter
+    .route("/:id/room-changes/review")
+    .patch((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, hotel_1.reviewHotelRoomChangesAdmin);
 hotelsRouter
     .route("/:id")
     .get((0, security_middleware_1.validateObjectId)("id"), hotel_1.getHotelById)

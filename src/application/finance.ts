@@ -257,7 +257,7 @@ export const getPartnerFinanceSummary = async (
         payoutVoided: round2(payoutVoided),
       },
       hotels: Array.from(byHotel.values()),
-      ledger,
+      ledger: ledger.filter((_, idx) => !(bookings[idx] as any)?.hiddenByPartner),
     });
   } catch (error) {
     next(error);

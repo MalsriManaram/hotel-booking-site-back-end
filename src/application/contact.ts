@@ -193,3 +193,23 @@ export const updateContactStatus = async (
     next(error);
   }
 };
+
+export const deleteContactAdmin = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const { id } = req.params;
+    const deleted = await Contact.findByIdAndDelete(id);
+    if (!deleted) {
+      throw new NotFoundError("Contact message not found");
+    }
+    res.status(200).json({
+      message: "Contact inquiry deleted",
+      contactId: String(deleted._id),
+    });
+  } catch (error) {
+    next(error);
+  }
+};

@@ -36,7 +36,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.deleteBookingAdmin = exports.deleteOldBookingUser = exports.markBookingRefundedAdmin = exports.updateBookingStatusAdmin = exports.getAllBookings = exports.cancelBooking = exports.getBookingsbyUserId = exports.getPartnerBookings = exports.getBookingsbyHotelId = exports.rejectPaymentProofAdmin = exports.submitPaymentProof = exports.createBooking = exports.validatePromoEndpoint = exports.evaluatePromoCode = void 0;
+exports.deleteBookingAdmin = exports.deleteOldBookingPartner = exports.deleteOldBookingUser = exports.markBookingRefundedAdmin = exports.updateBookingStatusAdmin = exports.getAllBookings = exports.cancelBooking = exports.getBookingsbyUserId = exports.getPartnerBookings = exports.getBookingsbyHotelId = exports.rejectPaymentProofAdmin = exports.submitPaymentProof = exports.createBooking = exports.validatePromoEndpoint = exports.evaluatePromoCode = void 0;
 const mongoose_1 = __importDefault(require("mongoose"));
 const Booking_1 = __importDefault(require("../infrastructure/schemas/Booking"));
 const Hotel_1 = __importStar(require("../infrastructure/schemas/Hotel"));
@@ -474,7 +474,10 @@ const getPartnerBookings = async (req, res, next) => {
         }
         await (0, booking_helpers_1.syncBookingLifecycleStatuses)({ hotelId: { $in: hotelIds } });
         const [bookings, adminChannels] = await Promise.all([
-            Booking_1.default.find({ hotelId: { $in: hotelIds } })
+            Booking_1.default.find({
+                hotelId: { $in: hotelIds },
+                hiddenByPartner: { $ne: true },
+            })
                 .populate({ path: "hotelId", model: "Hotel", select: "name location image" })
                 .sort({ createdAt: -1 }),
             (0, booking_helpers_1.getAdminContactChannels)(),
@@ -996,6 +999,40 @@ const deleteOldBookingUser = async (req, res, next) => {
     }
 };
 exports.deleteOldBookingUser = deleteOldBookingUser;
+const deleteOldBookingPartner = async (req, res, next) => {
+    try {
+        const { id } = req.params;
+        const userId = req?.auth?.userId;
+        const booking = await Booking_1.default.findById(id).populate({
+            path: "hotelId",
+            model: "Hotel",
+            select: "ownerId name",
+        });
+        if (!booking) {
+            throw new not_found_error_1.default("Booking not found");
+        }
+        if (!booking.hotelId || booking.hotelId.ownerId !== userId) {
+            throw new forbidden_error_1.default("You can only remove old records belonging to your own properties.");
+        }
+        const isOldStatus = ["Completed", "Canceled", "Expired", "No_Show"].includes(booking.status);
+        if (!isOldStatus) {
+            throw new validation_error_1.default("Active or upcoming reservations cannot be removed.");
+        }
+        if (["Escrow_Held", "Payable", "Overdue"].includes(booking.payoutStatus)) {
+            throw new validation_error_1.default("This booking still has an unsettled net payout and cannot be removed until settled.");
+        }
+        booking.hiddenByPartner = true;
+        await booking.save();
+        res.status(200).json({
+            message: `Removed old booking ${booking.bookingRef || id} from your Partner Portal.`,
+            bookingId: String(booking._id),
+        });
+    }
+    catch (error) {
+        next(error);
+    }
+};
+exports.deleteOldBookingPartner = deleteOldBookingPartner;
 const deleteBookingAdmin = async (req, res, next) => {
     try {
         const { id } = req.params;

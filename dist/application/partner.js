@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.deleteMyPartnerProfile = exports.revokePartnerAccess = exports.reviewPartnerApplication = exports.getClerkPartnerUsers = exports.getAllPartnerApplications = exports.createPartnerManuallyAdmin = exports.submitPartnerApplication = exports.claimPartnerRole = exports.updateMyPartnerProfile = exports.getMyPartnerProfile = exports.getMyPartnerStatus = void 0;
+exports.deleteMyPartnerProfile = exports.deletePartnerApplicationAdmin = exports.revokePartnerAccess = exports.reviewPartnerApplication = exports.getClerkPartnerUsers = exports.getAllPartnerApplications = exports.createPartnerManuallyAdmin = exports.submitPartnerApplication = exports.claimPartnerRole = exports.updateMyPartnerProfile = exports.getMyPartnerProfile = exports.getMyPartnerStatus = void 0;
 const crypto_1 = __importDefault(require("crypto"));
 const zod_1 = require("zod");
 const express_1 = require("@clerk/express");
@@ -747,6 +747,27 @@ const revokePartnerAccess = async (req, res, next) => {
     }
 };
 exports.revokePartnerAccess = revokePartnerAccess;
+const deletePartnerApplicationAdmin = async (req, res, next) => {
+    try {
+        const { id } = req.params;
+        const application = await PartnerApplication_1.default.findById(id);
+        if (!application) {
+            throw new not_found_error_1.default("Partner application not found");
+        }
+        if (application.status === "approved") {
+            throw new validation_error_1.default("Revoke active partner access first before deleting this application record.");
+        }
+        await PartnerApplication_1.default.findByIdAndDelete(id);
+        res.status(200).json({
+            message: `Deleted partner application for ${application.businessName || application.applicantName}`,
+            applicationId: String(id),
+        });
+    }
+    catch (error) {
+        next(error);
+    }
+};
+exports.deletePartnerApplicationAdmin = deletePartnerApplicationAdmin;
 const deleteMyPartnerProfile = async (req, res, next) => {
     try {
         const userId = req?.auth?.userId;

@@ -342,6 +342,13 @@ const bookingSchema = new mongoose.Schema(
       default: false,
       index: true,
     },
+    // Soft-delete flag so hotel partners can clear old Completed/Canceled/Expired/Voided
+    // rows from their portal without breaking Admin accounting records.
+    hiddenByPartner: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
   },
   { timestamps: true }
 );

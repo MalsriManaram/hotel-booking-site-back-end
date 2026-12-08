@@ -18,17 +18,14 @@ const roomTypeSchema = new mongoose_1.default.Schema({
     },
     type: {
         type: String,
-        enum: [
-            "single",
-            "double",
-            "twin",
-            "deluxe",
-            "suite",
-            "family",
-            "villa",
-            "custom",
-        ],
+        trim: true,
         default: "custom",
+    },
+    // Optional hotel-specific category name (empty when roomOrganizationMode === "rooms_only")
+    categoryLabel: {
+        type: String,
+        default: "",
+        trim: true,
     },
     name: {
         type: String,
@@ -71,17 +68,32 @@ function slugifyRoomKey(raw) {
         .replace(/[^a-z0-9]+/g, "-")
         .replace(/^-+|-+$/g, "") || "room";
 }
-function normalizeRoomTypes(roomTypes, fallbackBasePrice = 100) {
+function normalizeRoomTypes(roomTypes, fallbackBasePrice = 100, mode = "categories") {
     const source = Array.isArray(roomTypes) && roomTypes.length > 0
         ? roomTypes
         : buildDefaultRoomTypes(fallbackBasePrice);
+    const isRoomsOnly = mode === "rooms_only";
     const usedKeys = new Set();
     return source.map((rt, index) => {
+        const cleanName = String(rt.name || "").trim() || `Room ${index + 1}`;
+        const cleanCategory = isRoomsOnly
+            ? ""
+            : String(rt.categoryLabel !== undefined && rt.categoryLabel !== null
+                ? rt.categoryLabel
+                : rt.type && rt.type !== "custom" && rt.type !== "room"
+                    ? rt.type
+                    : "").trim();
+        const normalizedType = isRoomsOnly
+            ? "room"
+            : String(rt.type || (cleanCategory ? slugifyRoomKey(cleanCategory) : "custom")).trim() ||
+                "custom";
         const rawKey = rt.roomKey
             ? slugifyRoomKey(rt.roomKey)
-            : usedKeys.has(slugifyRoomKey(rt.type || ""))
-                ? slugifyRoomKey(rt.name || `${rt.type || "room"}-${index + 1}`)
-                : slugifyRoomKey(rt.type || rt.name || `room-${index + 1}`);
+            : isRoomsOnly
+                ? slugifyRoomKey(cleanName || `room-${index + 1}`)
+                : usedKeys.has(slugifyRoomKey(normalizedType))
+                    ? slugifyRoomKey(cleanName || `${normalizedType}-${index + 1}`)
+                    : slugifyRoomKey(normalizedType || cleanName || `room-${index + 1}`);
         let uniqueKey = rawKey;
         let suffix = 2;
         while (usedKeys.has(uniqueKey)) {
@@ -91,13 +103,14 @@ function normalizeRoomTypes(roomTypes, fallbackBasePrice = 100) {
         usedKeys.add(uniqueKey);
         return {
             roomKey: uniqueKey,
-            type: rt.type || "custom",
-            name: rt.name || "Standard Room",
+            type: normalizedType,
+            categoryLabel: cleanCategory,
+            name: cleanName,
             description: rt.description || "",
             price: Math.max(0, Number(rt.price) || fallbackBasePrice),
             capacityAdults: Math.max(1, Number(rt.capacityAdults) || 2),
             capacityChildren: Math.max(0, Number(rt.capacityChildren) || 0),
-            totalRooms: Math.max(0, Number(rt.totalRooms ?? 4)),
+            totalRooms: Math.max(0, Number(rt.totalRooms ?? (isRoomsOnly ? 1 : 4))),
             isActive: rt.isActive !== false,
         };
     });
@@ -144,9 +157,57 @@ const hotelSchema = new mongoose_1.default.Schema({
         type: [String],
         default: [],
     },
+    roomOrganizationMode: {
+        type: String,
+        enum: ["categories", "rooms_only"],
+        default: "categories",
+    },
     roomTypes: {
         type: [roomTypeSchema],
         default: [],
+    },
+    // Staged Partner edits to Room Categories / Rooms awaiting StayLux Admin approval
+    pendingRoomChanges: {
+        status: {
+            type: String,
+            enum: ["none", "pending", "rejected"],
+            default: "none",
+        },
+        roomOrganizationMode: {
+            type: String,
+            enum: ["categories", "rooms_only"],
+            default: "categories",
+        },
+        roomTypes: {
+            type: [roomTypeSchema],
+            default: [],
+        },
+        note: {
+            type: String,
+            default: "",
+            trim: true,
+        },
+        rejectionReason: {
+            type: String,
+            default: "",
+            trim: true,
+        },
+        submittedAt: {
+            type: Date,
+            default: null,
+        },
+        submittedBy: {
+            type: String,
+            default: null,
+        },
+        reviewedAt: {
+            type: Date,
+            default: null,
+        },
+        reviewedBy: {
+            type: String,
+            default: null,
+        },
     },
     policies: {
         checkIn: { type: String, default: "14:00" },
@@ -317,9 +378,11 @@ function normalizeHotelDoc(doc, options) {
         : false;
     const obj = typeof doc.toObject === "function" ? doc.toObject() : { ...doc };
     const basePrice = Number(obj.price) || 100;
+    const mode = obj.roomOrganizationMode === "rooms_only" ? "rooms_only" : "categories";
+    obj.roomOrganizationMode = mode;
     obj.roomTypes =
         Array.isArray(obj.roomTypes) && obj.roomTypes.length > 0
-            ? normalizeRoomTypes(obj.roomTypes, basePrice)
+            ? normalizeRoomTypes(obj.roomTypes, basePrice, mode)
             : [];
     obj.amenities = Array.isArray(obj.amenities)
         ? obj.amenities.map((a) => String(a || "").trim()).filter(Boolean)
@@ -354,6 +417,29 @@ function normalizeHotelDoc(doc, options) {
             accountNumber: obj.payoutBankDetails?.accountNumber || "",
             swiftCode: obj.payoutBankDetails?.swiftCode || "",
         };
+        obj.pendingRoomChanges = obj.pendingRoomChanges?.status
+            ? {
+                status: obj.pendingRoomChanges.status,
+                roomOrganizationMode: obj.pendingRoomChanges.roomOrganizationMode === "rooms_only"
+                    ? "rooms_only"
+                    : "categories",
+                roomTypes: Array.isArray(obj.pendingRoomChanges.roomTypes)
+                    ? obj.pendingRoomChanges.roomTypes
+                    : [],
+                note: obj.pendingRoomChanges.note || "",
+                rejectionReason: obj.pendingRoomChanges.rejectionReason || "",
+                submittedAt: obj.pendingRoomChanges.submittedAt || null,
+                reviewedAt: obj.pendingRoomChanges.reviewedAt || null,
+            }
+            : {
+                status: "none",
+                roomOrganizationMode: mode,
+                roomTypes: [],
+                note: "",
+                rejectionReason: "",
+                submittedAt: null,
+                reviewedAt: null,
+            };
     }
     else {
         // Admin-mediated privacy wall: strip direct hotel contact & payout details from public guest APIs
@@ -362,6 +448,7 @@ function normalizeHotelDoc(doc, options) {
         delete obj.contactPhone;
         delete obj.payoutBankDetails;
         delete obj.commissionRate;
+        delete obj.pendingRoomChanges;
     }
     return obj;
 }

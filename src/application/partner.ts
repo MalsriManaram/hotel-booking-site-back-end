@@ -908,6 +908,33 @@ export const revokePartnerAccess = async (
   }
 };
 
+export const deletePartnerApplicationAdmin = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const { id } = req.params;
+    const application: any = await PartnerApplication.findById(id);
+    if (!application) {
+      throw new NotFoundError("Partner application not found");
+    }
+    if (application.status === "approved") {
+      throw new ValidationError(
+        "Revoke active partner access first before deleting this application record."
+      );
+    }
+
+    await PartnerApplication.findByIdAndDelete(id);
+    res.status(200).json({
+      message: `Deleted partner application for ${application.businessName || application.applicantName}`,
+      applicationId: String(id),
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const deleteMyPartnerProfile = async (
   req: Request,
   res: Response,

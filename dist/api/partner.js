@@ -40,4 +40,7 @@ partnerRouter
 partnerRouter
     .route("/admin/:id/revoke")
     .patch((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, partner_1.revokePartnerAccess);
+partnerRouter
+    .route("/admin/:id")
+    .delete((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, partner_1.deletePartnerApplicationAdmin);
 exports.default = partnerRouter;

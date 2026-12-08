@@ -18,4 +18,7 @@ contactRouter
 contactRouter
     .route("/:id/status")
     .patch((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, contact_1.updateContactStatus);
+contactRouter
+    .route("/:id")
+    .delete((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, contact_1.deleteContactAdmin);
 exports.default = contactRouter;

@@ -3,6 +3,7 @@ import {
   createContact,
   getAllContacts,
   updateContactStatus,
+  deleteContactAdmin,
 } from "../application/contact";
 import { isAuthenticated } from "./middlewares/authentication-middleware";
 import { isAdmin } from "./middlewares/authorization-middleware";
@@ -20,5 +21,9 @@ contactRouter
 contactRouter
   .route("/:id/status")
   .patch(validateObjectId("id"), isAuthenticated, isAdmin, updateContactStatus);
+
+contactRouter
+  .route("/:id")
+  .delete(validateObjectId("id"), isAuthenticated, isAdmin, deleteContactAdmin);
 
 export default contactRouter;
