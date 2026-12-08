@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.deleteMyPartnerProfile = exports.revokePartnerAccess = exports.reviewPartnerApplication = exports.getAllPartnerApplications = exports.submitPartnerApplication = exports.getMyPartnerStatus = void 0;
+exports.deleteMyPartnerProfile = exports.revokePartnerAccess = exports.reviewPartnerApplication = exports.getAllPartnerApplications = exports.submitPartnerApplication = exports.claimPartnerRole = exports.getMyPartnerStatus = void 0;
 const zod_1 = require("zod");
 const express_1 = require("@clerk/express");
 const PartnerApplication_1 = __importDefault(require("../infrastructure/schemas/PartnerApplication"));
@@ -84,6 +84,60 @@ const getMyPartnerStatus = async (req, res, next) => {
     }
 };
 exports.getMyPartnerStatus = getMyPartnerStatus;
+const claimPartnerRole = async (req, res, next) => {
+    try {
+        const userId = req?.auth?.userId;
+        if (!userId) {
+            throw new forbidden_error_1.default("Authentication required");
+        }
+        const user = await express_1.clerkClient.users.getUser(userId);
+        const existingRole = user?.publicMetadata?.role;
+        if (existingRole === "admin") {
+            throw new forbidden_error_1.default("Admin accounts cannot switch to a Hotel Partner role.");
+        }
+        if (existingRole === "hotel_partner" || existingRole === "hotel") {
+            res.status(200).json({
+                role: "hotel_partner",
+                message: "Hotel Partner account is active.",
+            });
+            return;
+        }
+        // Strictly prevent existing Traveler ("user") accounts from converting into partners
+        if (existingRole === "user" ||
+            user?.unsafeMetadata?.intendedRole === "user") {
+            throw new forbidden_error_1.default("Traveler accounts cannot be converted into Hotel Partner accounts. Please sign out and register a separate Hotel Partner account.");
+        }
+        const existingBooking = await Booking_1.default.exists({ userId });
+        if (existingBooking) {
+            throw new forbidden_error_1.default("Accounts with guest travel bookings cannot be converted into Hotel Partner accounts.");
+        }
+        const intendedPartner = user?.unsafeMetadata?.intendedRole === "hotel_partner";
+        const createdRecently = typeof user?.createdAt === "number" &&
+            Date.now() - user.createdAt < 15 * 60 * 1000;
+        if (!intendedPartner && !(createdRecently && !existingRole)) {
+            throw new forbidden_error_1.default("Only newly registered Hotel Partner accounts can claim the Hotel Partner role.");
+        }
+        await express_1.clerkClient.users.updateUserMetadata(userId, {
+            publicMetadata: {
+                ...(user.publicMetadata || {}),
+                role: "hotel_partner",
+            },
+            unsafeMetadata: {
+                ...(user.unsafeMetadata || {}),
+                intendedRole: "hotel_partner",
+            },
+        });
+        (0, authorization_middleware_1.invalidateRoleCache)(userId);
+        res.status(200).json({
+            role: "hotel_partner",
+            message: "Hotel Partner account activated!",
+        });
+    }
+    catch (error) {
+        next(error);
+    }
+};
+exports.claimPartnerRole = claimPartnerRole;
 const submitPartnerApplication = async (req, res, next) => {
     try {
         const userId = req?.auth?.userId;

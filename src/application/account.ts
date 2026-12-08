@@ -118,3 +118,48 @@ export const deleteMyGuestAccount = async (
     next(error);
   }
 };
+
+export const claimUserRole = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const userId = (req as any)?.auth?.userId;
+    if (!userId) {
+      throw new ForbiddenError("Authentication required");
+    }
+
+    const user = await clerkClient.users.getUser(userId);
+    const existingRole = user?.publicMetadata?.role;
+
+    if (
+      existingRole === "admin" ||
+      existingRole === "hotel_partner" ||
+      existingRole === "hotel"
+    ) {
+      res.status(200).json({ role: existingRole });
+      return;
+    }
+
+    // Do not stamp "user" if this account was just created on /partner/sign-up
+    if (user?.unsafeMetadata?.intendedRole === "hotel_partner") {
+      res.status(200).json({ role: "pending_partner" });
+      return;
+    }
+
+    if (existingRole !== "user") {
+      await clerkClient.users.updateUserMetadata(userId, {
+        publicMetadata: {
+          ...(user.publicMetadata || {}),
+          role: "user",
+        },
+      });
+      invalidateRoleCache(userId);
+    }
+
+    res.status(200).json({ role: "user" });
+  } catch (error) {
+    next(error);
+  }
+};

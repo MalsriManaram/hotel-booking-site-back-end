@@ -1,6 +1,7 @@
 import express from "express";
 import {
   getMyPartnerStatus,
+  claimPartnerRole,
   submitPartnerApplication,
   getAllPartnerApplications,
   reviewPartnerApplication,
@@ -19,6 +20,9 @@ partnerRouter
   .route("/me")
   .get(isAuthenticated, getMyPartnerStatus)
   .delete(isAuthenticated, isHotelPartner, deleteMyPartnerProfile);
+partnerRouter
+  .route("/claim-partner-role")
+  .post(isAuthenticated, claimPartnerRole);
 partnerRouter
   .route("/apply")
   .post(partnerApplyLimiter, isAuthenticated, isHotelPartner, submitPartnerApplication);

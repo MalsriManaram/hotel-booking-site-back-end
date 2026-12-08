@@ -16,6 +16,9 @@ partnerRouter
     .get(authentication_middleware_1.isAuthenticated, partner_1.getMyPartnerStatus)
     .delete(authentication_middleware_1.isAuthenticated, authorization_middleware_1.isHotelPartner, partner_1.deleteMyPartnerProfile);
 partnerRouter
+    .route("/claim-partner-role")
+    .post(authentication_middleware_1.isAuthenticated, partner_1.claimPartnerRole);
+partnerRouter
     .route("/apply")
     .post(partnerApplyLimiter, authentication_middleware_1.isAuthenticated, authorization_middleware_1.isHotelPartner, partner_1.submitPartnerApplication);
 partnerRouter

@@ -104,6 +104,82 @@ export const getMyPartnerStatus = async (
   }
 };
 
+export const claimPartnerRole = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const userId = (req as any)?.auth?.userId;
+    if (!userId) {
+      throw new ForbiddenError("Authentication required");
+    }
+
+    const user = await clerkClient.users.getUser(userId);
+    const existingRole = user?.publicMetadata?.role;
+
+    if (existingRole === "admin") {
+      throw new ForbiddenError("Admin accounts cannot switch to a Hotel Partner role.");
+    }
+
+    if (existingRole === "hotel_partner" || existingRole === "hotel") {
+      res.status(200).json({
+        role: "hotel_partner",
+        message: "Hotel Partner account is active.",
+      });
+      return;
+    }
+
+    // Strictly prevent existing Traveler ("user") accounts from converting into partners
+    if (
+      existingRole === "user" ||
+      user?.unsafeMetadata?.intendedRole === "user"
+    ) {
+      throw new ForbiddenError(
+        "Traveler accounts cannot be converted into Hotel Partner accounts. Please sign out and register a separate Hotel Partner account."
+      );
+    }
+
+    const existingBooking = await Booking.exists({ userId });
+    if (existingBooking) {
+      throw new ForbiddenError(
+        "Accounts with guest travel bookings cannot be converted into Hotel Partner accounts."
+      );
+    }
+
+    const intendedPartner =
+      user?.unsafeMetadata?.intendedRole === "hotel_partner";
+    const createdRecently =
+      typeof user?.createdAt === "number" &&
+      Date.now() - user.createdAt < 15 * 60 * 1000;
+
+    if (!intendedPartner && !(createdRecently && !existingRole)) {
+      throw new ForbiddenError(
+        "Only newly registered Hotel Partner accounts can claim the Hotel Partner role."
+      );
+    }
+
+    await clerkClient.users.updateUserMetadata(userId, {
+      publicMetadata: {
+        ...(user.publicMetadata || {}),
+        role: "hotel_partner",
+      },
+      unsafeMetadata: {
+        ...(user.unsafeMetadata || {}),
+        intendedRole: "hotel_partner",
+      },
+    });
+    invalidateRoleCache(userId);
+
+    res.status(200).json({
+      role: "hotel_partner",
+      message: "Hotel Partner account activated!",
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const submitPartnerApplication = async (
   req: Request,
   res: Response,

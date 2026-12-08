@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.deleteMyGuestAccount = void 0;
+exports.claimUserRole = exports.deleteMyGuestAccount = void 0;
 exports.assertGuestAccountDeletable = assertGuestAccountDeletable;
 exports.anonymizeGuestData = anonymizeGuestData;
 const express_1 = require("@clerk/express");
@@ -95,3 +95,38 @@ const deleteMyGuestAccount = async (req, res, next) => {
     }
 };
 exports.deleteMyGuestAccount = deleteMyGuestAccount;
+const claimUserRole = async (req, res, next) => {
+    try {
+        const userId = req?.auth?.userId;
+        if (!userId) {
+            throw new forbidden_error_1.default("Authentication required");
+        }
+        const user = await express_1.clerkClient.users.getUser(userId);
+        const existingRole = user?.publicMetadata?.role;
+        if (existingRole === "admin" ||
+            existingRole === "hotel_partner" ||
+            existingRole === "hotel") {
+            res.status(200).json({ role: existingRole });
+            return;
+        }
+        // Do not stamp "user" if this account was just created on /partner/sign-up
+        if (user?.unsafeMetadata?.intendedRole === "hotel_partner") {
+            res.status(200).json({ role: "pending_partner" });
+            return;
+        }
+        if (existingRole !== "user") {
+            await express_1.clerkClient.users.updateUserMetadata(userId, {
+                publicMetadata: {
+                    ...(user.publicMetadata || {}),
+                    role: "user",
+                },
+            });
+            (0, authorization_middleware_1.invalidateRoleCache)(userId);
+        }
+        res.status(200).json({ role: "user" });
+    }
+    catch (error) {
+        next(error);
+    }
+};
+exports.claimUserRole = claimUserRole;
