@@ -311,6 +311,7 @@ const updateHotel = async (req, res, next) => {
             throw new not_found_error_1.default("Hotel not found");
         }
         const updatePayload = { ...parsed.data };
+        delete updatePayload.ownerId;
         if (updatePayload.roomTypes && updatePayload.roomTypes.length > 0) {
             updatePayload.roomTypes = (0, Hotel_1.normalizeRoomTypes)(updatePayload.roomTypes, existing.price || 100);
             const minRoomPrice = Math.min(...updatePayload.roomTypes

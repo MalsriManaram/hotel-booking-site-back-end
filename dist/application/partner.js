@@ -277,16 +277,9 @@ const updateMyPartnerProfile = async (req, res, next) => {
             if (data.payoutBankDetails.accountNumber) {
                 profile.bankDetailsUpdatedAt = new Date();
             }
-            // Sync partner profile payout bank details to owned hotels that do not have a bank account yet
+            // Sync partner profile payout bank details across all owned hotels so Admin Finance always sees the latest bank account
             if (data.payoutBankDetails.accountNumber) {
-                await Hotel_1.default.updateMany({
-                    ownerId: userId,
-                    $or: [
-                        { "payoutBankDetails.accountNumber": { $exists: false } },
-                        { "payoutBankDetails.accountNumber": "" },
-                        { "payoutBankDetails.accountNumber": null },
-                    ],
-                }, { $set: { payoutBankDetails: profile.payoutBankDetails } });
+                await Hotel_1.default.updateMany({ ownerId: userId }, { $set: { payoutBankDetails: profile.payoutBankDetails } });
             }
         }
         await profile.save();
@@ -514,9 +507,9 @@ const createPartnerManuallyAdmin = async (req, res, next) => {
                 applicantEmail: data.contactEmail,
                 businessName: data.businessName,
                 contactEmail: data.contactEmail,
-                contactPhone: data.contactPhone || "+94112458900",
-                whatsappNumber: (data.whatsappNumber || "+94771234567").replace(/[^0-9+]/g, ""),
-                city: data.city || "Pending",
+                contactPhone: data.contactPhone || "",
+                whatsappNumber: (data.whatsappNumber || "").replace(/[^0-9+]/g, ""),
+                city: data.city || "",
                 country: data.country || "",
                 propertyCount: 1,
                 notes: data.notes || "Created manually by StayLux Admin with One-Time Password",
@@ -719,6 +712,23 @@ const revokePartnerAccess = async (req, res, next) => {
             }
             catch (err) {
                 logger_1.default.warn("Clerk role revoke warning:", err?.message ?? err);
+            }
+            // Suspend the revoked partner's hotels and deactivate hotel-specific offers so no new bookings arrive
+            const revokedHotels = await Hotel_1.default.find({ ownerId: application.userId }, { _id: 1 });
+            if (revokedHotels.length > 0) {
+                const revokedIds = revokedHotels.map((h) => h._id);
+                await Promise.all([
+                    Hotel_1.default.updateMany({ _id: { $in: revokedIds } }, {
+                        $set: {
+                            isListed: false,
+                            approvalStatus: "suspended",
+                            rejectionReason: req.body?.reason || "Partner access revoked by administrator",
+                        },
+                    }),
+                    Offer_1.default.updateMany({ hotelId: { $in: revokedIds } }, { $set: { isActive: false } }),
+                    ...revokedIds.map((hid) => (0, embedding_1.removeHotelVector)(String(hid)).catch(() => { })),
+                ]);
+                (0, hotel_filters_1.invalidateHotelFiltersCache)();
             }
         }
         application.status = "rejected";

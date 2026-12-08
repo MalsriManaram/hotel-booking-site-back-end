@@ -335,17 +335,10 @@ export const updateMyPartnerProfile = async (
         profile.bankDetailsUpdatedAt = new Date();
       }
 
-      // Sync partner profile payout bank details to owned hotels that do not have a bank account yet
+      // Sync partner profile payout bank details across all owned hotels so Admin Finance always sees the latest bank account
       if (data.payoutBankDetails.accountNumber) {
         await Hotel.updateMany(
-          {
-            ownerId: userId,
-            $or: [
-              { "payoutBankDetails.accountNumber": { $exists: false } },
-              { "payoutBankDetails.accountNumber": "" },
-              { "payoutBankDetails.accountNumber": null },
-            ],
-          },
+          { ownerId: userId },
           { $set: { payoutBankDetails: profile.payoutBankDetails } }
         );
       }
@@ -642,9 +635,9 @@ export const createPartnerManuallyAdmin = async (
         applicantEmail: data.contactEmail,
         businessName: data.businessName,
         contactEmail: data.contactEmail,
-        contactPhone: data.contactPhone || "+94112458900",
-        whatsappNumber: (data.whatsappNumber || "+94771234567").replace(/[^0-9+]/g, ""),
-        city: data.city || "Pending",
+        contactPhone: data.contactPhone || "",
+        whatsappNumber: (data.whatsappNumber || "").replace(/[^0-9+]/g, ""),
+        city: data.city || "",
         country: data.country || "",
         propertyCount: 1,
         notes: data.notes || "Created manually by StayLux Admin with One-Time Password",
@@ -868,6 +861,34 @@ export const revokePartnerAccess = async (
         invalidateRoleCache(application.userId);
       } catch (err: any) {
         logger.warn("Clerk role revoke warning:", err?.message ?? err);
+      }
+
+      // Suspend the revoked partner's hotels and deactivate hotel-specific offers so no new bookings arrive
+      const revokedHotels = await Hotel.find(
+        { ownerId: application.userId },
+        { _id: 1 }
+      );
+      if (revokedHotels.length > 0) {
+        const revokedIds = revokedHotels.map((h) => h._id);
+        await Promise.all([
+          Hotel.updateMany(
+            { _id: { $in: revokedIds } },
+            {
+              $set: {
+                isListed: false,
+                approvalStatus: "suspended",
+                rejectionReason:
+                  req.body?.reason || "Partner access revoked by administrator",
+              },
+            }
+          ),
+          Offer.updateMany(
+            { hotelId: { $in: revokedIds } },
+            { $set: { isActive: false } }
+          ),
+          ...revokedIds.map((hid) => removeHotelVector(String(hid)).catch(() => {})),
+        ]);
+        invalidateHotelFiltersCache();
       }
     }
 

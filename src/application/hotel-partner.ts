@@ -7,6 +7,8 @@ import Hotel, {
 } from "../infrastructure/schemas/Hotel";
 import PartnerProfile from "../infrastructure/schemas/PartnerProfile";
 import Booking from "../infrastructure/schemas/Booking";
+import Offer from "../infrastructure/schemas/Offer";
+import RoomBlock from "../infrastructure/schemas/RoomBlock";
 import NotFoundError from "../domain/errors/not-found-error";
 import ValidationError from "../domain/errors/validation-error";
 import ForbiddenError from "../domain/errors/forbidden-error";
@@ -203,7 +205,55 @@ export const deletePartnerHotel = async (
       throw new ForbiddenError("You can only delete your own hotel properties");
     }
 
-    await Hotel.findByIdAndDelete(hotelId);
+    await syncBookingLifecycleStatuses({ hotelId });
+    const now = new Date();
+
+    const [activeStays, unsettledPayouts] = await Promise.all([
+      Booking.countDocuments({
+        hotelId,
+        status: { $in: ["Confirmed", "Checked_In", "Ongoing"] },
+        departureDate: { $gte: now },
+      }),
+      Booking.countDocuments({
+        hotelId,
+        payoutStatus: { $in: ["Escrow_Held", "Payable", "Overdue"] },
+      }),
+    ]);
+
+    if (activeStays > 0) {
+      throw new ValidationError(
+        `Cannot delete "${existing.name}" while ${activeStays} confirmed upcoming stay(s) exist. Pause the listing instead until guests have checked out.`
+      );
+    }
+    if (unsettledPayouts > 0) {
+      throw new ValidationError(
+        `Cannot delete "${existing.name}" while ${unsettledPayouts} booking payout(s) are still pending settlement from StayLux Admin.`
+      );
+    }
+
+    await Promise.all([
+      Booking.updateMany(
+        {
+          hotelId,
+          status: { $in: ["Pending_Payment", "Pending_Confirmation"] },
+        },
+        {
+          $set: {
+            status: "Canceled",
+            paymentStatus: "Expired",
+            payoutStatus: "Voided",
+            commissionStatus: "Waived",
+            canceledBy: "hotel",
+            cancellationReason: "Property removed by hotel partner",
+          },
+        }
+      ),
+      RoomBlock.deleteMany({ hotelId }),
+      Offer.updateMany({ hotelId }, { $set: { isActive: false } }),
+      Hotel.findByIdAndDelete(hotelId),
+    ]);
+
+    invalidateHotelFiltersCache();
     removeHotelVector(hotelId).catch((err) =>
       logger.warn("Vector cleanup warning on deletePartnerHotel:", err?.message ?? err)
     );
@@ -235,6 +285,13 @@ export const togglePartnerHotelListing = async (
         ? req.body.isListed
         : !existing.isListed;
     await existing.save();
+
+    invalidateHotelFiltersCache();
+    if (existing.isListed && existing.approvalStatus === "approved") {
+      upsertHotelVector(existing).catch(() => {});
+    } else {
+      removeHotelVector(hotelId).catch(() => {});
+    }
 
     res
       .status(200)

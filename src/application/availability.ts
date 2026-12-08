@@ -11,6 +11,7 @@ import ForbiddenError from "../domain/errors/forbidden-error";
 import ValidationError from "../domain/errors/validation-error";
 import { checkIsAdminRequest } from "../api/middlewares/authorization-middleware";
 import { upsertHotelVector } from "./embedding";
+import { invalidateHotelFiltersCache } from "./hotel-filters";
 
 export const INACTIVE_BOOKING_STATUSES = ["Canceled", "No_Show", "Expired"];
 
@@ -22,6 +23,20 @@ export function toDateKey(d: Date): string {
 }
 
 export function startOfDay(input: Date | string): Date {
+  if (typeof input === "string") {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(input.trim());
+    if (match) {
+      return new Date(
+        Number(match[1]),
+        Number(match[2]) - 1,
+        Number(match[3]),
+        0,
+        0,
+        0,
+        0
+      );
+    }
+  }
   const d = new Date(input);
   d.setHours(0, 0, 0, 0);
   return d;
@@ -323,13 +338,14 @@ export const updatePartnerRoomInventory = async (
     hotelDoc.price = minPrice;
     await hotelDoc.save();
 
+    invalidateHotelFiltersCache();
     if (hotelDoc.approvalStatus === "approved") {
       upsertHotelVector(hotelDoc).catch(() => {});
     }
 
     res.status(200).json({
       message: "Room inventory updated",
-      hotel: normalizeHotelDoc(hotelDoc),
+      hotel: normalizeHotelDoc(hotelDoc, { includePrivateContact: true }),
     });
   } catch (error) {
     next(error);

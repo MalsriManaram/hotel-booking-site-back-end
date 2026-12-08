@@ -84,4 +84,4 @@ export const CreateHotelDTO = z.object({
   ownerId: z.string().trim().max(120).nullable().optional(),
 });
 
-export const UpdateHotelDTO = CreateHotelDTO.partial();
+export const UpdateHotelDTO = CreateHotelDTO.omit({ ownerId: true }).partial();

@@ -6,6 +6,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.updateAdminAiSettings = exports.getAdminAiSettings = exports.settleHotelDueCommissions = exports.settleSingleBookingCommission = exports.updateHotelCommissionRate = exports.updateAdminBankAndPayoutSettings = exports.updatePlatformCommissionSettings = exports.getAdminFinanceSummary = exports.sendPartnerPayoutReminder = exports.getPartnerFinanceSummary = exports.getPublicBankDetails = void 0;
 const Booking_1 = __importDefault(require("../infrastructure/schemas/Booking"));
 const Hotel_1 = __importDefault(require("../infrastructure/schemas/Hotel"));
+const PartnerProfile_1 = __importDefault(require("../infrastructure/schemas/PartnerProfile"));
 const PlatformSettings_1 = require("../infrastructure/schemas/PlatformSettings");
 const gemini_1 = require("./gemini");
 const booking_helpers_1 = require("./booking-helpers");
@@ -71,10 +72,12 @@ exports.getPublicBankDetails = getPublicBankDetails;
 const getPartnerFinanceSummary = async (req, res, next) => {
     try {
         const userId = req?.auth?.userId;
-        const [settings, hotels] = await Promise.all([
+        const [settings, hotels, partnerProfile] = await Promise.all([
             (0, PlatformSettings_1.getCachedPlatformSettings)(),
             Hotel_1.default.find({ ownerId: userId }).sort({ createdAt: -1 }),
+            PartnerProfile_1.default.findOne({ userId }).lean(),
         ]);
+        const profileBank = partnerProfile?.payoutBankDetails || {};
         const defaultRate = Number(settings.defaultCommissionRate ?? 10);
         const hotelIds = hotels.map((h) => h._id);
         if (hotelIds.length > 0) {
@@ -107,7 +110,9 @@ const getPartnerFinanceSummary = async (req, res, next) => {
                     ? Number(h.commissionRate)
                     : defaultRate,
                 isCustomRate: h.commissionRate !== null && h.commissionRate !== undefined,
-                payoutBankDetails: h.payoutBankDetails || {},
+                payoutBankDetails: h.payoutBankDetails?.accountNumber
+                    ? h.payoutBankDetails
+                    : profileBank,
                 bookingsCount: 0,
                 grossRevenue: 0,
                 commissionDeducted: 0,
@@ -122,8 +127,9 @@ const getPartnerFinanceSummary = async (req, res, next) => {
             const hId = String(b.hotelId?._id || b.hotelId);
             const { finalAmt, rate, commAmt, netAmt, payoutStatus } = getBookingFinancials(b, defaultRate);
             const row = byHotel.get(hId);
-            const isActiveBooking = !["Canceled", "No_Show", "Expired"].includes(b.status);
-            if (isActiveBooking) {
+            const isPaidValid = (b.paymentStatus === "Paid" || b.adminConfirmed) &&
+                !["Canceled", "No_Show", "Expired"].includes(b.status);
+            if (isPaidValid) {
                 grossRevenue += finalAmt;
                 totalCommissionDeducted += commAmt;
                 netHotelEarnings += netAmt;
@@ -272,7 +278,7 @@ exports.sendPartnerPayoutReminder = sendPartnerPayoutReminder;
 const getAdminFinanceSummary = async (_req, res, next) => {
     try {
         await (0, booking_helpers_1.syncBookingLifecycleStatuses)({});
-        const [settings, hotels, bookings] = await Promise.all([
+        const [settings, hotels, bookings, partnerProfiles] = await Promise.all([
             (0, PlatformSettings_1.getCachedPlatformSettings)(),
             Hotel_1.default.find().sort({ createdAt: -1 }),
             Booking_1.default.find()
@@ -282,7 +288,9 @@ const getAdminFinanceSummary = async (_req, res, next) => {
                 select: "name location ownerId commissionRate payoutBankDetails contactEmail",
             })
                 .sort({ createdAt: -1 }),
+            PartnerProfile_1.default.find({}, { userId: 1, payoutBankDetails: 1 }).lean(),
         ]);
+        const profileBankByOwner = new Map(partnerProfiles.map((p) => [p.userId, p.payoutBankDetails || {}]));
         const defaultRate = Number(settings.defaultCommissionRate ?? 10);
         let grossCollected = 0;
         let platformCommissionRetained = 0;
@@ -302,7 +310,9 @@ const getAdminFinanceSummary = async (_req, res, next) => {
                 effectiveCommissionRate: h.commissionRate !== null && h.commissionRate !== undefined
                     ? Number(h.commissionRate)
                     : defaultRate,
-                payoutBankDetails: h.payoutBankDetails || {},
+                payoutBankDetails: h.payoutBankDetails?.accountNumber
+                    ? h.payoutBankDetails
+                    : (h.ownerId ? profileBankByOwner.get(h.ownerId) : null) || {},
                 bookingsCount: 0,
                 grossCollected: 0,
                 commissionRetained: 0,

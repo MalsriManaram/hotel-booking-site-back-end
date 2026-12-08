@@ -30,17 +30,17 @@ const partnerApplicationSchema = new mongoose.Schema(
     },
     contactPhone: {
       type: String,
-      required: true,
+      default: "",
       trim: true,
     },
     whatsappNumber: {
       type: String,
-      required: true,
+      default: "",
       trim: true,
     },
     city: {
       type: String,
-      required: true,
+      default: "",
       trim: true,
     },
     country: {

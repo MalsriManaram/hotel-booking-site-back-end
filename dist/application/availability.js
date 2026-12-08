@@ -51,6 +51,7 @@ const forbidden_error_1 = __importDefault(require("../domain/errors/forbidden-er
 const validation_error_1 = __importDefault(require("../domain/errors/validation-error"));
 const authorization_middleware_1 = require("../api/middlewares/authorization-middleware");
 const embedding_1 = require("./embedding");
+const hotel_filters_1 = require("./hotel-filters");
 exports.INACTIVE_BOOKING_STATUSES = ["Canceled", "No_Show", "Expired"];
 function toDateKey(d) {
     const year = d.getFullYear();
@@ -59,6 +60,12 @@ function toDateKey(d) {
     return `${year}-${month}-${day}`;
 }
 function startOfDay(input) {
+    if (typeof input === "string") {
+        const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(input.trim());
+        if (match) {
+            return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]), 0, 0, 0, 0);
+        }
+    }
     const d = new Date(input);
     d.setHours(0, 0, 0, 0);
     return d;
@@ -277,12 +284,13 @@ const updatePartnerRoomInventory = async (req, res, next) => {
         hotelDoc.roomTypes = normalized;
         hotelDoc.price = minPrice;
         await hotelDoc.save();
+        (0, hotel_filters_1.invalidateHotelFiltersCache)();
         if (hotelDoc.approvalStatus === "approved") {
             (0, embedding_1.upsertHotelVector)(hotelDoc).catch(() => { });
         }
         res.status(200).json({
             message: "Room inventory updated",
-            hotel: (0, Hotel_1.normalizeHotelDoc)(hotelDoc),
+            hotel: (0, Hotel_1.normalizeHotelDoc)(hotelDoc, { includePrivateContact: true }),
         });
     }
     catch (error) {

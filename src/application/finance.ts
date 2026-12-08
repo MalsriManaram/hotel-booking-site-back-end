@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from "express";
 import Booking from "../infrastructure/schemas/Booking";
 import Hotel from "../infrastructure/schemas/Hotel";
+import PartnerProfile from "../infrastructure/schemas/PartnerProfile";
 import {
   getCachedPlatformSettings,
   getPlatformSettings,
@@ -93,10 +94,12 @@ export const getPartnerFinanceSummary = async (
 ) => {
   try {
     const userId = (req as any)?.auth?.userId;
-    const [settings, hotels] = await Promise.all([
+    const [settings, hotels, partnerProfile] = await Promise.all([
       getCachedPlatformSettings(),
       Hotel.find({ ownerId: userId }).sort({ createdAt: -1 }),
+      PartnerProfile.findOne({ userId }).lean(),
     ]);
+    const profileBank = (partnerProfile as any)?.payoutBankDetails || {};
 
     const defaultRate = Number(settings.defaultCommissionRate ?? 10);
     const hotelIds = hotels.map((h) => h._id);
@@ -136,7 +139,9 @@ export const getPartnerFinanceSummary = async (
             ? Number(h.commissionRate)
             : defaultRate,
         isCustomRate: h.commissionRate !== null && h.commissionRate !== undefined,
-        payoutBankDetails: (h as any).payoutBankDetails || {},
+        payoutBankDetails: (h as any).payoutBankDetails?.accountNumber
+          ? (h as any).payoutBankDetails
+          : profileBank,
         bookingsCount: 0,
         grossRevenue: 0,
         commissionDeducted: 0,
@@ -154,10 +159,10 @@ export const getPartnerFinanceSummary = async (
         getBookingFinancials(b, defaultRate);
       const row = byHotel.get(hId);
 
-      const isActiveBooking = !["Canceled", "No_Show", "Expired"].includes(
-        b.status
-      );
-      if (isActiveBooking) {
+      const isPaidValid =
+        (b.paymentStatus === "Paid" || b.adminConfirmed) &&
+        !["Canceled", "No_Show", "Expired"].includes(b.status);
+      if (isPaidValid) {
         grossRevenue += finalAmt;
         totalCommissionDeducted += commAmt;
         netHotelEarnings += netAmt;
@@ -322,7 +327,7 @@ export const getAdminFinanceSummary = async (
 ) => {
   try {
     await syncBookingLifecycleStatuses({});
-    const [settings, hotels, bookings] = await Promise.all([
+    const [settings, hotels, bookings, partnerProfiles] = await Promise.all([
       getCachedPlatformSettings(),
       Hotel.find().sort({ createdAt: -1 }),
       Booking.find()
@@ -332,7 +337,11 @@ export const getAdminFinanceSummary = async (
           select: "name location ownerId commissionRate payoutBankDetails contactEmail",
         })
         .sort({ createdAt: -1 }),
+      PartnerProfile.find({}, { userId: 1, payoutBankDetails: 1 }).lean(),
     ]);
+    const profileBankByOwner = new Map<string, any>(
+      (partnerProfiles as any[]).map((p) => [p.userId, p.payoutBankDetails || {}])
+    );
 
     const defaultRate = Number(settings.defaultCommissionRate ?? 10);
 
@@ -356,7 +365,9 @@ export const getAdminFinanceSummary = async (
           h.commissionRate !== null && h.commissionRate !== undefined
             ? Number(h.commissionRate)
             : defaultRate,
-        payoutBankDetails: (h as any).payoutBankDetails || {},
+        payoutBankDetails: (h as any).payoutBankDetails?.accountNumber
+          ? (h as any).payoutBankDetails
+          : (h.ownerId ? profileBankByOwner.get(h.ownerId) : null) || {},
         bookingsCount: 0,
         grossCollected: 0,
         commissionRetained: 0,

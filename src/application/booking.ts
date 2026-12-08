@@ -9,7 +9,11 @@ import NotFoundError from "../domain/errors/not-found-error";
 import ForbiddenError from "../domain/errors/forbidden-error";
 import { checkIsAdminRequest } from "../api/middlewares/authorization-middleware";
 import Offer from "../infrastructure/schemas/Offer";
-import { assertRoomAvailability, findMatchingRoomType } from "./availability";
+import {
+  assertRoomAvailability,
+  findMatchingRoomType,
+  startOfDay,
+} from "./availability";
 import logger from "../infrastructure/logger";
 import {
   VALID_BOOKING_STATUSES,
@@ -118,14 +122,13 @@ export const createBooking = async (
     }
     const hotel = normalizeHotelDoc(hotelDoc, { includePrivateContact: true });
 
-    const arrival = new Date(data.arrivalDate);
-    const departure = new Date(data.departureDate);
+    const arrival = startOfDay(data.arrivalDate);
+    const departure = startOfDay(data.departureDate);
     if (isNaN(arrival.getTime()) || isNaN(departure.getTime())) {
       throw new ValidationError("Invalid arrival or departure date");
     }
 
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
+    const todayStart = startOfDay(new Date());
     if (arrival < new Date(todayStart.getTime() - 43_200_000)) {
       throw new ValidationError("Arrival date cannot be in the past");
     }
@@ -135,7 +138,7 @@ export const createBooking = async (
 
     const nights = Math.max(
       1,
-      Math.ceil((departure.getTime() - arrival.getTime()) / 86_400_000)
+      Math.round((departure.getTime() - arrival.getTime()) / 86_400_000)
     );
 
     const roomTypes = Array.isArray(hotel.roomTypes) ? hotel.roomTypes : [];
@@ -564,6 +567,14 @@ export const cancelBooking = async (
       booking.refundAmount = Number(booking.finalAmount || booking.payment || 0);
     }
 
+    // Release promo redemption count if an unpaid hold is canceled before payment
+    if (!isPaidOrConfirmed && booking.promoCode) {
+      Offer.updateOne(
+        { code: booking.promoCode, usedCount: { $gt: 0 } },
+        { $inc: { usedCount: -1 } }
+      ).catch(() => {});
+    }
+
     syncCommissionStatusForBooking(booking);
     await booking.save();
 
@@ -711,10 +722,36 @@ export const updateBookingStatusAdmin = async (
     }
 
     const adminUserId = (req as any)?.auth?.userId || null;
+    const effectiveStatus = status || booking.status;
+    const isInactiveTarget = ["Canceled", "No_Show", "Expired"].includes(
+      effectiveStatus
+    );
     const isNowConfirming =
-      adminConfirmed === true ||
-      status === "Confirmed" ||
-      (paymentStatus === "Paid" && !wasConfirmed && status !== "Canceled");
+      !isInactiveTarget &&
+      (adminConfirmed === true ||
+        status === "Confirmed" ||
+        (paymentStatus === "Paid" && !wasConfirmed));
+
+    // If Admin explicitly restores a previously canceled/expired booking into an active status, verify room availability first
+    if (wasCanceled && !isInactiveTarget && booking.hotelId) {
+      const normalizedHotel = normalizeHotelDoc(booking.hotelId, {
+        includePrivateContact: true,
+      });
+      const matchedRoom = findMatchingRoomType(
+        normalizedHotel.roomTypes || [],
+        booking.roomKey || booking.roomType
+      );
+      if (matchedRoom) {
+        await assertRoomAvailability({
+          hotelId: String(normalizedHotel._id),
+          roomTypes: normalizedHotel.roomTypes || [],
+          matchedRoom,
+          arrival: new Date(booking.arrivalDate),
+          departure: new Date(booking.departureDate),
+          roomsCount: Math.max(1, Number(booking.roomsCount) || 1),
+        });
+      }
+    }
 
     if (isNowConfirming) {
       booking.status =
@@ -730,7 +767,8 @@ export const updateBookingStatusAdmin = async (
       const settings = await getCachedPlatformSettings();
       if (
         !booking.payoutReleaseDate ||
-        booking.payoutStatus === "Pending_Payment"
+        booking.payoutStatus === "Pending_Payment" ||
+        booking.payoutStatus === "Voided"
       ) {
         const schedule = computePayoutSchedule(
           new Date(booking.arrivalDate),
@@ -744,15 +782,15 @@ export const updateBookingStatusAdmin = async (
       }
     } else if (
       adminConfirmed === false ||
-      status === "Canceled" ||
-      status === "No_Show" ||
-      status === "Expired"
+      status === "Pending_Payment" ||
+      paymentStatus === "Awaiting_Bank_Transfer" ||
+      isInactiveTarget
     ) {
       booking.adminConfirmed = false;
       booking.adminConfirmedAt = null;
       booking.adminConfirmedBy = null;
       if (booking.payoutStatus !== "Paid_To_Hotel") {
-        booking.payoutStatus = "Voided";
+        booking.payoutStatus = isInactiveTarget ? "Voided" : "Pending_Payment";
       }
       if (
         status === "Canceled" &&
@@ -942,6 +980,17 @@ export const deleteBookingAdmin = async (
     const deleted = await Booking.findByIdAndDelete(id);
     if (!deleted) {
       throw new NotFoundError("Reservation not found");
+    }
+
+    if (
+      deleted.promoCode &&
+      !deleted.adminConfirmed &&
+      deleted.paymentStatus !== "Paid"
+    ) {
+      Offer.updateOne(
+        { code: deleted.promoCode, usedCount: { $gt: 0 } },
+        { $inc: { usedCount: -1 } }
+      ).catch(() => {});
     }
 
     res.status(200).json({

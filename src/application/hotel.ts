@@ -357,6 +357,7 @@ export const updateHotel = async (
     }
 
     const updatePayload: any = { ...parsed.data };
+    delete updatePayload.ownerId;
     if (updatePayload.roomTypes && updatePayload.roomTypes.length > 0) {
       updatePayload.roomTypes = normalizeRoomTypes(
         updatePayload.roomTypes,

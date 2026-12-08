@@ -40,6 +40,8 @@ exports.getPartnerDashboardStats = exports.togglePartnerHotelListing = exports.d
 const Hotel_1 = __importStar(require("../infrastructure/schemas/Hotel"));
 const PartnerProfile_1 = __importDefault(require("../infrastructure/schemas/PartnerProfile"));
 const Booking_1 = __importDefault(require("../infrastructure/schemas/Booking"));
+const Offer_1 = __importDefault(require("../infrastructure/schemas/Offer"));
+const RoomBlock_1 = __importDefault(require("../infrastructure/schemas/RoomBlock"));
 const not_found_error_1 = __importDefault(require("../domain/errors/not-found-error"));
 const validation_error_1 = __importDefault(require("../domain/errors/validation-error"));
 const forbidden_error_1 = __importDefault(require("../domain/errors/forbidden-error"));
@@ -183,7 +185,44 @@ const deletePartnerHotel = async (req, res, next) => {
         if (existing.ownerId !== userId) {
             throw new forbidden_error_1.default("You can only delete your own hotel properties");
         }
-        await Hotel_1.default.findByIdAndDelete(hotelId);
+        await (0, booking_helpers_1.syncBookingLifecycleStatuses)({ hotelId });
+        const now = new Date();
+        const [activeStays, unsettledPayouts] = await Promise.all([
+            Booking_1.default.countDocuments({
+                hotelId,
+                status: { $in: ["Confirmed", "Checked_In", "Ongoing"] },
+                departureDate: { $gte: now },
+            }),
+            Booking_1.default.countDocuments({
+                hotelId,
+                payoutStatus: { $in: ["Escrow_Held", "Payable", "Overdue"] },
+            }),
+        ]);
+        if (activeStays > 0) {
+            throw new validation_error_1.default(`Cannot delete "${existing.name}" while ${activeStays} confirmed upcoming stay(s) exist. Pause the listing instead until guests have checked out.`);
+        }
+        if (unsettledPayouts > 0) {
+            throw new validation_error_1.default(`Cannot delete "${existing.name}" while ${unsettledPayouts} booking payout(s) are still pending settlement from StayLux Admin.`);
+        }
+        await Promise.all([
+            Booking_1.default.updateMany({
+                hotelId,
+                status: { $in: ["Pending_Payment", "Pending_Confirmation"] },
+            }, {
+                $set: {
+                    status: "Canceled",
+                    paymentStatus: "Expired",
+                    payoutStatus: "Voided",
+                    commissionStatus: "Waived",
+                    canceledBy: "hotel",
+                    cancellationReason: "Property removed by hotel partner",
+                },
+            }),
+            RoomBlock_1.default.deleteMany({ hotelId }),
+            Offer_1.default.updateMany({ hotelId }, { $set: { isActive: false } }),
+            Hotel_1.default.findByIdAndDelete(hotelId),
+        ]);
+        (0, hotel_filters_1.invalidateHotelFiltersCache)();
         (0, embedding_1.removeHotelVector)(hotelId).catch((err) => logger_1.default.warn("Vector cleanup warning on deletePartnerHotel:", err?.message ?? err));
         res.status(200).json({ message: "Hotel deleted successfully" });
     }
@@ -208,6 +247,13 @@ const togglePartnerHotelListing = async (req, res, next) => {
                 ? req.body.isListed
                 : !existing.isListed;
         await existing.save();
+        (0, hotel_filters_1.invalidateHotelFiltersCache)();
+        if (existing.isListed && existing.approvalStatus === "approved") {
+            (0, embedding_1.upsertHotelVector)(existing).catch(() => { });
+        }
+        else {
+            (0, embedding_1.removeHotelVector)(hotelId).catch(() => { });
+        }
         res
             .status(200)
             .json((0, Hotel_1.normalizeHotelDoc)(existing, { includePrivateContact: true }));
