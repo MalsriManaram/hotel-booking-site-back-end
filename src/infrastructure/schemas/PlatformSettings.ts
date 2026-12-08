@@ -16,7 +16,9 @@ export interface PlatformBankDetails {
 }
 
 const DEFAULT_BANK_INSTRUCTIONS =
-  "Transfer the exact booking total using your SLX booking reference in the bank transfer remarks, then send your payment slip via StayLux Admin WhatsApp, email, or upload it directly on this page before the 12-hour hold expires.";
+  "Transfer the exact booking total using your SLX booking reference in the bank transfer remarks, then submit your payment slip via Option 1 (Submit Bank Slip / Transfer Reference Here) or StayLux Admin WhatsApp before the 12-hour hold expires.";
+
+const LEGACY_EMAIL_INSTRUCTIONS_PATTERN = /WhatsApp,\s*email,\s*or\s*upload/i;
 
 export const DEFAULT_BANK_DETAILS: PlatformBankDetails = {
   bankName: "Commercial Bank of Ceylon PLC",
@@ -188,7 +190,11 @@ export async function getCachedPlatformSettings(): Promise<{
       accountNumber:
         src.bankDetails?.accountNumber || DEFAULT_BANK_DETAILS.accountNumber,
       swiftCode: src.bankDetails?.swiftCode || DEFAULT_BANK_DETAILS.swiftCode,
-      instructions: src.bankDetails?.instructions || DEFAULT_BANK_INSTRUCTIONS,
+      instructions:
+        src.bankDetails?.instructions &&
+        !LEGACY_EMAIL_INSTRUCTIONS_PATTERN.test(src.bankDetails.instructions)
+          ? src.bankDetails.instructions
+          : DEFAULT_BANK_INSTRUCTIONS,
     },
     paymentHoldHours: Math.max(1, Number(src.paymentHoldHours ?? 12)),
     freeCancellationDays: Math.max(0, Number(src.freeCancellationDays ?? 7)),

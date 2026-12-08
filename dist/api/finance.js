@@ -41,4 +41,7 @@ financeRouter
 financeRouter
     .route("/admin/bookings/:id/settle")
     .patch((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, finance_1.settleSingleBookingCommission);
+financeRouter
+    .route("/admin/bookings/:id/payout-reply")
+    .post((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, finance_1.replyPartnerPayoutMessageAdmin);
 exports.default = financeRouter;

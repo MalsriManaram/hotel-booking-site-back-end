@@ -44,7 +44,7 @@ async function run() {
         category: "Reservations & Bank Transfer",
         question: "How does StayLux Bank Transfer Booking work?",
         answer:
-          "When you complete the Booking Dialog on any property, StayLux places a 12-hour room hold with a unique SLX-... booking reference and displays StayLux's official bank account details. Transfer the amount and submit your receipt via StayLux Admin WhatsApp, Admin Email, or My Bookings. Once Admin verifies the transfer, your official Booking Confirmed email is sent.",
+          "When you complete the Booking Dialog on any property, StayLux places a 12-hour room hold with a unique SLX-... booking reference and displays StayLux's official bank account details. Transfer the amount and submit your receipt via Option 1 (Submit Bank Slip / Transfer Reference Here) in My Bookings or StayLux Admin WhatsApp. If an incorrect slip is uploaded, you have 12 hours to resubmit before the booking is automatically canceled. Once Admin verifies the transfer, your official Booking Confirmed email is sent.",
       },
     }
   );

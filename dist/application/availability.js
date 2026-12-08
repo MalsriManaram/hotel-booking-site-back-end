@@ -52,6 +52,7 @@ const validation_error_1 = __importDefault(require("../domain/errors/validation-
 const authorization_middleware_1 = require("../api/middlewares/authorization-middleware");
 const embedding_1 = require("./embedding");
 const hotel_filters_1 = require("./hotel-filters");
+const booking_helpers_1 = require("./booking-helpers");
 exports.INACTIVE_BOOKING_STATUSES = ["Canceled", "No_Show", "Expired"];
 function toDateKey(d) {
     const year = d.getFullYear();
@@ -80,22 +81,8 @@ function findMatchingRoomType(roomTypes, requestedKeyOrType) {
         null);
 }
 async function computeNightlyOccupancyMap(hotelId, roomTypes, windowStart, windowEnd) {
-    // Release any expired 12-hour unpaid holds for this hotel before checking inventory
-    await Booking_1.default.updateMany({
-        hotelId,
-        status: { $in: ["Pending_Payment", "Pending_Confirmation"] },
-        paymentStatus: { $in: ["Awaiting_Bank_Transfer", "Pending_WhatsApp"] },
-        paymentExpiresAt: { $ne: null, $lt: new Date() },
-    }, {
-        $set: {
-            status: "Expired",
-            paymentStatus: "Expired",
-            payoutStatus: "Voided",
-            commissionStatus: "Waived",
-            canceledBy: "system",
-            cancellationReason: "Unpaid bank transfer hold expired automatically",
-        },
-    });
+    // Release any expired 12-hour unpaid holds or overdue slip resubmissions before checking inventory
+    await (0, booking_helpers_1.expireOverdueUnpaidBookings)({ hotelId });
     const [activeBookings, blocks] = await Promise.all([
         Booking_1.default.find({
             hotelId,

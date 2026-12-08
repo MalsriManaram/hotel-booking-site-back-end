@@ -62,7 +62,7 @@ exports.DEFAULT_SITE_CONTENT = {
         mapTitle: "StayLux Headquarters — Colombo 03",
         responseTimeNote: "We typically respond within 2 hours",
         calloutTitle: "Need Help With a Bank Transfer or Booking?",
-        calloutDescription: "Send your SLX booking reference and bank transfer receipt to StayLux Admin on WhatsApp or email for fast verification, cancellation assistance, or bespoke requests.",
+        calloutDescription: "Send your SLX booking reference and bank transfer slip via My Bookings or StayLux Admin WhatsApp for fast verification, cancellation assistance, or bespoke requests.",
         socials: {
             facebook: "https://facebook.com",
             twitter: "https://twitter.com",

@@ -8,7 +8,8 @@ exports.invalidatePlatformSettingsCache = invalidatePlatformSettingsCache;
 exports.getPlatformSettings = getPlatformSettings;
 exports.getCachedPlatformSettings = getCachedPlatformSettings;
 const mongoose_1 = __importDefault(require("mongoose"));
-const DEFAULT_BANK_INSTRUCTIONS = "Transfer the exact booking total using your SLX booking reference in the bank transfer remarks, then send your payment slip via StayLux Admin WhatsApp, email, or upload it directly on this page before the 12-hour hold expires.";
+const DEFAULT_BANK_INSTRUCTIONS = "Transfer the exact booking total using your SLX booking reference in the bank transfer remarks, then submit your payment slip via Option 1 (Submit Bank Slip / Transfer Reference Here) or StayLux Admin WhatsApp before the 12-hour hold expires.";
+const LEGACY_EMAIL_INSTRUCTIONS_PATTERN = /WhatsApp,\s*email,\s*or\s*upload/i;
 exports.DEFAULT_BANK_DETAILS = {
     bankName: "Commercial Bank of Ceylon PLC",
     branchName: "Colombo 03 Corporate Branch",
@@ -149,7 +150,10 @@ async function getCachedPlatformSettings() {
             accountName: src.bankDetails?.accountName || exports.DEFAULT_BANK_DETAILS.accountName,
             accountNumber: src.bankDetails?.accountNumber || exports.DEFAULT_BANK_DETAILS.accountNumber,
             swiftCode: src.bankDetails?.swiftCode || exports.DEFAULT_BANK_DETAILS.swiftCode,
-            instructions: src.bankDetails?.instructions || DEFAULT_BANK_INSTRUCTIONS,
+            instructions: src.bankDetails?.instructions &&
+                !LEGACY_EMAIL_INSTRUCTIONS_PATTERN.test(src.bankDetails.instructions)
+                ? src.bankDetails.instructions
+                : DEFAULT_BANK_INSTRUCTIONS,
         },
         paymentHoldHours: Math.max(1, Number(src.paymentHoldHours ?? 12)),
         freeCancellationDays: Math.max(0, Number(src.freeCancellationDays ?? 7)),

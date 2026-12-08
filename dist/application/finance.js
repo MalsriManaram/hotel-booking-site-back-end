@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.updateAdminAiSettings = exports.getAdminAiSettings = exports.settleHotelDueCommissions = exports.settleSingleBookingCommission = exports.updateHotelCommissionRate = exports.updateAdminBankAndPayoutSettings = exports.updatePlatformCommissionSettings = exports.getAdminFinanceSummary = exports.sendPartnerPayoutReminder = exports.getPartnerFinanceSummary = exports.getPublicBankDetails = void 0;
+exports.updateAdminAiSettings = exports.getAdminAiSettings = exports.settleHotelDueCommissions = exports.settleSingleBookingCommission = exports.updateHotelCommissionRate = exports.updateAdminBankAndPayoutSettings = exports.updatePlatformCommissionSettings = exports.getAdminFinanceSummary = exports.replyPartnerPayoutMessageAdmin = exports.sendPartnerPayoutReminder = exports.getPartnerFinanceSummary = exports.getPublicBankDetails = void 0;
 const Booking_1 = __importDefault(require("../infrastructure/schemas/Booking"));
 const Hotel_1 = __importDefault(require("../infrastructure/schemas/Hotel"));
 const PartnerProfile_1 = __importDefault(require("../infrastructure/schemas/PartnerProfile"));
@@ -82,10 +82,11 @@ exports.getPublicBankDetails = getPublicBankDetails;
 const getPartnerFinanceSummary = async (req, res, next) => {
     try {
         const userId = req?.auth?.userId;
-        const [settings, hotels, partnerProfile] = await Promise.all([
+        const [settings, hotels, partnerProfile, adminChannels] = await Promise.all([
             (0, PlatformSettings_1.getCachedPlatformSettings)(),
             Hotel_1.default.find({ ownerId: userId }).sort({ createdAt: -1 }),
             PartnerProfile_1.default.findOne({ userId }).lean(),
+            (0, booking_helpers_1.getAdminContactChannels)(),
         ]);
         const profileBank = partnerProfile?.payoutBankDetails || {};
         const defaultRate = Number(settings.defaultCommissionRate ?? 10);
@@ -193,8 +194,12 @@ const getPartnerFinanceSummary = async (req, res, next) => {
                 payoutDueDate: b.payoutDueDate || null,
                 payoutPaidAt: b.payoutPaidAt || null,
                 payoutReference: b.payoutReference || "",
+                payoutProofImage: b.payoutProofImage || "",
+                payoutProofNote: b.payoutProofNote || "",
                 payoutReminderCount: b.payoutReminderCount || 0,
                 lastPayoutReminderAt: b.lastPayoutReminderAt || null,
+                payoutDisputeNote: b.payoutDisputeNote || "",
+                payoutMessages: Array.isArray(b.payoutMessages) ? b.payoutMessages : [],
                 createdAt: b.createdAt,
             };
         });
@@ -203,7 +208,12 @@ const getPartnerFinanceSummary = async (req, res, next) => {
             payoutPolicy: {
                 freeCancellationDays: settings.freeCancellationDays,
                 payoutReleaseRule: settings.payoutReleaseRule,
+                payoutCycleHours: settings.payoutCycleHours,
                 payoutGraceDays: settings.payoutGraceDays,
+            },
+            adminContact: {
+                whatsappDigits: adminChannels.adminWhatsappDigits,
+                email: adminChannels.adminEmail,
             },
             totals: {
                 grossRevenue: round2(grossRevenue),
@@ -240,30 +250,40 @@ const sendPartnerPayoutReminder = async (req, res, next) => {
         if (!booking.hotelId || booking.hotelId.ownerId !== userId) {
             throw new forbidden_error_1.default("You can only send payout reminders for your own properties");
         }
-        if (!["Payable", "Overdue"].includes(booking.payoutStatus)) {
-            throw new validation_error_1.default("Payout reminders can only be sent once a booking payout is Payable or Overdue.");
+        if (!["Escrow_Held", "Payable", "Overdue"].includes(booking.payoutStatus)) {
+            throw new validation_error_1.default("Messages about pending/late payouts can only be sent before a payout is marked Paid.");
         }
         if ((0, booking_helpers_1.parseMoney)(booking.hotelNetAmount) <= 0 ||
             (0, booking_helpers_1.parseMoney)(booking.finalAmount ?? booking.payment) <= 0) {
             throw new validation_error_1.default("Zero-amount bookings do not have a payable hotel payout.");
         }
-        // Throttle to 1 reminder per 12 hours per booking to prevent spam
+        // Light anti-spam throttle (1 minute) while allowing real partner-admin communication
         if (booking.lastPayoutReminderAt &&
-            Date.now() - new Date(booking.lastPayoutReminderAt).getTime() <
-                12 * 3600000) {
-            throw new validation_error_1.default("A payout reminder was already logged within the last 12 hours.");
+            Date.now() - new Date(booking.lastPayoutReminderAt).getTime() < 60000) {
+            throw new validation_error_1.default("Please wait a moment before sending another message on this booking.");
         }
+        const messageText = note ||
+            `Requesting an update on ${booking.payoutStatus
+                .toLowerCase()
+                .replace(/_/g, " ")} net payout for booking ${booking.bookingRef}.`;
         booking.payoutReminderCount = (booking.payoutReminderCount || 0) + 1;
         booking.lastPayoutReminderAt = new Date();
-        if (note) {
-            booking.payoutDisputeNote = note;
+        booking.payoutDisputeNote = messageText;
+        if (!Array.isArray(booking.payoutMessages)) {
+            booking.payoutMessages = [];
         }
+        booking.payoutMessages.push({
+            senderRole: "partner",
+            senderName: booking.hotelId?.name || "Hotel Partner",
+            message: messageText,
+            createdAt: new Date(),
+        });
         await booking.save();
         const adminChannels = await (0, booking_helpers_1.getAdminContactChannels)();
         (0, booking_helpers_1.sendBookingEmail)({
             to: adminChannels.adminEmail,
-            subject: `[${booking.payoutStatus}] Hotel Payout Reminder #${booking.payoutReminderCount} — ${booking.bookingRef}`,
-            heading: "Hotel Partner Payout Escalation",
+            subject: `[${booking.payoutStatus}] Hotel Partner Late-Payout Message #${booking.payoutReminderCount} — ${booking.bookingRef}`,
+            heading: "Hotel Partner Payout Message / Escalation",
             bookingRef: booking.bookingRef || String(booking._id),
             hotelName: booking.hotelId?.name || "Partner Hotel",
             roomName: booking.roomName || booking.roomType,
@@ -275,13 +295,13 @@ const sendPartnerPayoutReminder = async (req, res, next) => {
             statusLabel: `${booking.payoutStatus} (Due: ${booking.payoutDueDate
                 ? new Date(booking.payoutDueDate).toDateString()
                 : "Immediately"})`,
-            extraNote: note ||
-                `Partner requested settlement for booking ${booking.bookingRef}. Review their bank details in StayLux Admin Finance.`,
+            extraNote: messageText,
         }).catch(() => { });
         res.status(200).json({
-            message: "Payout reminder logged and sent to StayLux Admin. You can also pause new listings anytime until settled.",
+            message: "Message sent to StayLux Admin and logged on this payout.",
             payoutReminderCount: booking.payoutReminderCount,
             lastPayoutReminderAt: booking.lastPayoutReminderAt,
+            payoutMessages: booking.payoutMessages,
         });
     }
     catch (error) {
@@ -289,6 +309,67 @@ const sendPartnerPayoutReminder = async (req, res, next) => {
     }
 };
 exports.sendPartnerPayoutReminder = sendPartnerPayoutReminder;
+const replyPartnerPayoutMessageAdmin = async (req, res, next) => {
+    try {
+        const { id } = req.params;
+        const message = String(req.body?.message || "").trim().slice(0, 800);
+        if (!message) {
+            throw new validation_error_1.default("Please enter a reply message for the hotel partner.");
+        }
+        const booking = await Booking_1.default.findById(id).populate({
+            path: "hotelId",
+            model: "Hotel",
+            select: "name ownerId contactEmail",
+        });
+        if (!booking) {
+            throw new not_found_error_1.default("Booking not found");
+        }
+        if (!Array.isArray(booking.payoutMessages)) {
+            booking.payoutMessages = [];
+        }
+        booking.payoutMessages.push({
+            senderRole: "admin",
+            senderName: "StayLux Admin",
+            message,
+            createdAt: new Date(),
+        });
+        await booking.save();
+        let recipientEmail = booking.hotelId?.contactEmail || "";
+        if (!recipientEmail && booking.hotelId?.ownerId) {
+            const profile = await PartnerProfile_1.default.findOne({
+                userId: booking.hotelId.ownerId,
+            })
+                .select("contactEmail")
+                .lean();
+            recipientEmail = profile?.contactEmail || "";
+        }
+        if (recipientEmail) {
+            (0, booking_helpers_1.sendBookingEmail)({
+                to: recipientEmail,
+                subject: `StayLux Admin Reply on Payout (${booking.bookingRef})`,
+                heading: "StayLux Finance Admin Replied to Your Payout Inquiry",
+                bookingRef: booking.bookingRef || String(booking._id),
+                hotelName: booking.hotelId?.name || "Your Property",
+                roomName: booking.roomName || booking.roomType,
+                roomsCount: booking.roomsCount || 1,
+                arrivalDate: new Date(booking.arrivalDate),
+                departureDate: new Date(booking.departureDate),
+                totalPrice: booking.hotelNetAmount || 0,
+                priceLabel: "Hotel Net Payout",
+                statusLabel: String(booking.payoutStatus || "Payable").replace(/_/g, " "),
+                extraNote: `Admin Reply: ${message} — View the full conversation in your Partner Dashboard under Net Payouts or Reservations.`,
+            }).catch(() => { });
+        }
+        res.status(200).json({
+            message: "Reply sent to hotel partner.",
+            payoutMessages: booking.payoutMessages,
+        });
+    }
+    catch (error) {
+        next(error);
+    }
+};
+exports.replyPartnerPayoutMessageAdmin = replyPartnerPayoutMessageAdmin;
 const getAdminFinanceSummary = async (_req, res, next) => {
     try {
         await (0, booking_helpers_1.syncBookingLifecycleStatuses)({});
@@ -395,9 +476,13 @@ const getAdminFinanceSummary = async (_req, res, next) => {
                 payoutDueDate: b.payoutDueDate || null,
                 payoutPaidAt: b.payoutPaidAt || null,
                 payoutReference: b.payoutReference || "",
+                payoutProofImage: b.payoutProofImage || "",
+                payoutProofNote: b.payoutProofNote || "",
                 payoutReminderCount: b.payoutReminderCount || 0,
                 lastPayoutReminderAt: b.lastPayoutReminderAt || null,
                 payoutDisputeNote: b.payoutDisputeNote || "",
+                payoutMessages: Array.isArray(b.payoutMessages) ? b.payoutMessages : [],
+                partnerPayoutBankDetails: row?.payoutBankDetails || {},
                 refundStatus: b.refundStatus || "None",
                 refundAmount: Number(b.refundAmount) || 0,
                 createdAt: b.createdAt,
@@ -558,13 +643,21 @@ const settleSingleBookingCommission = async (req, res, next) => {
             `PAYOUT-${Date.now()}`)
             .trim()
             .slice(0, 120);
+        const payoutProofImage = String(req.body?.payoutProofImage || "").trim();
+        const payoutProofNote = String(req.body?.payoutProofNote || "")
+            .trim()
+            .slice(0, 400);
         if (!["Escrow_Held", "Payable", "Overdue", "Paid_To_Hotel", "Voided"].includes(payoutStatus)) {
             throw new validation_error_1.default("Invalid payoutStatus");
+        }
+        if (payoutProofImage &&
+            !/^(?:https?:\/\/|data:image\/(?:png|jpe?g|webp|gif|avif);base64,)/i.test(payoutProofImage)) {
+            throw new validation_error_1.default("Invalid payout proof image format");
         }
         const booking = await Booking_1.default.findById(id).populate({
             path: "hotelId",
             model: "Hotel",
-            select: "name contactEmail",
+            select: "name ownerId contactEmail",
         });
         if (!booking) {
             throw new not_found_error_1.default("Booking not found");
@@ -582,11 +675,20 @@ const settleSingleBookingCommission = async (req, res, next) => {
             if (booking.paymentStatus !== "Paid" && !booking.adminConfirmed) {
                 throw new validation_error_1.default("Verify the guest's bank transfer before settling the hotel partner payout.");
             }
+            if (!payoutProofImage && !booking.payoutProofImage) {
+                throw new validation_error_1.default("Please attach the bank transfer payout proof slip for the hotel partner.");
+            }
         }
         booking.payoutStatus = payoutStatus;
         if (payoutStatus === "Paid_To_Hotel") {
             booking.payoutPaidAt = new Date();
             booking.payoutReference = payoutReference;
+            if (payoutProofImage) {
+                booking.payoutProofImage = payoutProofImage;
+            }
+            if (payoutProofNote) {
+                booking.payoutProofNote = payoutProofNote;
+            }
             booking.commissionStatus = "Paid";
             booking.commissionPaidAt = new Date();
             booking.settlementReference = payoutReference;
@@ -594,27 +696,42 @@ const settleSingleBookingCommission = async (req, res, next) => {
         else {
             booking.payoutPaidAt = null;
             booking.payoutReference = "";
+            booking.payoutProofImage = "";
+            booking.payoutProofNote = "";
         }
         await booking.save();
-        if (payoutStatus === "Paid_To_Hotel" && booking.hotelId?.contactEmail) {
-            (0, booking_helpers_1.sendBookingEmail)({
-                to: booking.hotelId.contactEmail,
-                subject: `Net Payout Transferred (${booking.bookingRef}) — $${booking.hotelNetAmount} USD`,
-                heading: "StayLux Net Hotel Payout Sent",
-                bookingRef: booking.bookingRef || String(booking._id),
-                hotelName: booking.hotelId.name || "Your Property",
-                roomName: booking.roomName || booking.roomType,
-                roomsCount: booking.roomsCount || 1,
-                arrivalDate: new Date(booking.arrivalDate),
-                departureDate: new Date(booking.departureDate),
-                totalPrice: booking.hotelNetAmount || 0,
-                priceLabel: "Net Payout Transferred",
-                statusLabel: `Paid to Hotel (Transfer Ref: ${payoutReference})`,
-                extraNote: `Gross: $${booking.finalAmount} USD • Website Commission (${booking.commissionRate}%): -$${booking.commissionAmount} USD • Transferred Net: $${booking.hotelNetAmount} USD.`,
-            }).catch(() => { });
+        if (payoutStatus === "Paid_To_Hotel") {
+            let partnerEmail = booking.hotelId?.contactEmail || "";
+            if (!partnerEmail && booking.hotelId?.ownerId) {
+                const profile = await PartnerProfile_1.default.findOne({
+                    userId: booking.hotelId.ownerId,
+                })
+                    .select("contactEmail")
+                    .lean();
+                partnerEmail = profile?.contactEmail || "";
+            }
+            if (partnerEmail) {
+                (0, booking_helpers_1.sendBookingEmail)({
+                    to: partnerEmail,
+                    subject: `Net Payout Confirmed & Proof Uploaded (${booking.bookingRef}) — $${booking.hotelNetAmount} USD`,
+                    heading: "StayLux Net Hotel Payout Confirmed",
+                    bookingRef: booking.bookingRef || String(booking._id),
+                    hotelName: booking.hotelId?.name || "Your Property",
+                    roomName: booking.roomName || booking.roomType,
+                    roomsCount: booking.roomsCount || 1,
+                    arrivalDate: new Date(booking.arrivalDate),
+                    departureDate: new Date(booking.departureDate),
+                    totalPrice: booking.hotelNetAmount || 0,
+                    priceLabel: "Net Payout Transferred",
+                    statusLabel: `Paid to Hotel (Transfer Ref: ${payoutReference})`,
+                    extraNote: `Gross: $${booking.finalAmount} USD • Website Commission (${booking.commissionRate}%): -$${booking.commissionAmount} USD • Transferred Net: $${booking.hotelNetAmount} USD.${payoutProofNote ? ` Note: ${payoutProofNote}.` : ""} You can inspect the uploaded bank transfer proof slip anytime in your StayLux Partner Dashboard (Reservations or Net Payouts).`,
+                }).catch(() => { });
+            }
         }
         res.status(200).json({
-            message: `Hotel payout marked as ${payoutStatus.replace(/_/g, " ")}`,
+            message: payoutStatus === "Paid_To_Hotel"
+                ? "Partner payout confirmed with proof slip and automated email sent to hotel partner!"
+                : `Hotel payout marked as ${payoutStatus.replace(/_/g, " ")}`,
             booking,
         });
     }
@@ -631,30 +748,76 @@ const settleHotelDueCommissions = async (req, res, next) => {
             `PAYOUT-${Date.now()}`)
             .trim()
             .slice(0, 120);
+        const payoutProofImage = String(req.body?.payoutProofImage || "").trim();
+        const payoutProofNote = String(req.body?.payoutProofNote || "")
+            .trim()
+            .slice(0, 400);
+        if (payoutProofImage &&
+            !/^(?:https?:\/\/|data:image\/(?:png|jpe?g|webp|gif|avif);base64,)/i.test(payoutProofImage)) {
+            throw new validation_error_1.default("Invalid payout proof image format");
+        }
         const hotel = await Hotel_1.default.findById(hotelId);
         if (!hotel) {
             throw new not_found_error_1.default("Hotel not found");
         }
         await (0, booking_helpers_1.syncBookingLifecycleStatuses)({ hotelId });
-        const result = await Booking_1.default.updateMany({
+        const dueBookings = await Booking_1.default.find({
             hotelId,
             status: { $nin: ["Canceled", "No_Show", "Expired"] },
             refundStatus: { $nin: ["Refund_Pending", "Refunded"] },
             hotelNetAmount: { $gt: 0 },
             finalAmount: { $gt: 0 },
             payoutStatus: { $in: ["Payable", "Overdue"] },
-        }, {
-            $set: {
-                payoutStatus: "Paid_To_Hotel",
-                payoutPaidAt: new Date(),
-                payoutReference,
-                commissionStatus: "Paid",
-                commissionPaidAt: new Date(),
-                settlementReference: payoutReference,
-            },
-        });
-        if (result.modifiedCount === 0) {
+        })
+            .select("_id hotelNetAmount bookingRef")
+            .lean();
+        if (dueBookings.length === 0) {
             throw new validation_error_1.default(`No payable or overdue non-zero net payouts found for ${hotel.name}.`);
+        }
+        const updateFields = {
+            payoutStatus: "Paid_To_Hotel",
+            payoutPaidAt: new Date(),
+            payoutReference,
+            commissionStatus: "Paid",
+            commissionPaidAt: new Date(),
+            settlementReference: payoutReference,
+        };
+        if (payoutProofImage) {
+            updateFields.payoutProofImage = payoutProofImage;
+        }
+        if (payoutProofNote) {
+            updateFields.payoutProofNote = payoutProofNote;
+        }
+        const result = await Booking_1.default.updateMany({ _id: { $in: dueBookings.map((b) => b._id) } }, { $set: updateFields });
+        const totalTransferred = round2(dueBookings.reduce((sum, b) => sum + (0, booking_helpers_1.parseMoney)(b.hotelNetAmount), 0));
+        let partnerEmail = hotel.contactEmail || "";
+        if (!partnerEmail && hotel.ownerId) {
+            const profile = await PartnerProfile_1.default.findOne({ userId: hotel.ownerId })
+                .select("contactEmail")
+                .lean();
+            partnerEmail = profile?.contactEmail || "";
+        }
+        if (partnerEmail) {
+            const refs = dueBookings
+                .map((b) => b.bookingRef)
+                .filter(Boolean)
+                .slice(0, 6)
+                .join(", ");
+            (0, booking_helpers_1.sendBookingEmail)({
+                to: partnerEmail,
+                subject: `Batch Net Payout Confirmed (${result.modifiedCount} Booking${result.modifiedCount > 1 ? "s" : ""}) — $${totalTransferred} USD`,
+                heading: "StayLux Batch Hotel Payout Confirmed",
+                bookingRef: refs || payoutReference,
+                hotelName: hotel.name,
+                roomName: `${result.modifiedCount} Confirmed Booking(s)`,
+                roomsCount: result.modifiedCount,
+                arrivalDate: new Date(),
+                departureDate: new Date(),
+                totalPrice: totalTransferred,
+                priceLabel: "Total Net Payout Transferred",
+                statusLabel: `Paid to Hotel (Transfer Ref: ${payoutReference})`,
+                extraNote: `StayLux Admin has confirmed your payout transfer of $${totalTransferred} USD across ${result.modifiedCount} booking(s).${payoutProofNote ? ` Note: ${payoutProofNote}.` : ""} View your payment proof slip anytime inside your StayLux Partner Dashboard.`,
+            }).catch(() => { });
         }
         res.status(200).json({
             message: `Marked ${result.modifiedCount} payable/overdue hotel payout(s) as transferred for ${hotel.name}`,

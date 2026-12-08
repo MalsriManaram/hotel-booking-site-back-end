@@ -2,8 +2,10 @@ import express from "express";
 import {
   createBooking,
   submitPaymentProof,
+  rejectPaymentProofAdmin,
   getBookingsbyUserId,
   cancelBooking,
+  deleteOldBookingUser,
   getBookingsbyHotelId,
   getAllBookings,
   getPartnerBookings,
@@ -34,6 +36,9 @@ bookingRouter
   .post(promoValidateLimiter, validatePromoEndpoint);
 bookingRouter.route("/cancel").post(isAuthenticated, cancelBooking);
 bookingRouter
+  .route("/user/:id")
+  .delete(validateObjectId("id"), isAuthenticated, deleteOldBookingUser);
+bookingRouter
   .route("/:id/payment-proof")
   .post(validateObjectId("id"), isAuthenticated, submitPaymentProof);
 
@@ -53,6 +58,14 @@ bookingRouter
     isAuthenticated,
     isAdmin,
     updateBookingStatusAdmin
+  );
+bookingRouter
+  .route("/:id/reject-slip")
+  .patch(
+    validateObjectId("id"),
+    isAuthenticated,
+    isAdmin,
+    rejectPaymentProofAdmin
   );
 bookingRouter
   .route("/:id/refund")

@@ -2,12 +2,17 @@ import { Request, Response, NextFunction } from "express";
 import mongoose from "mongoose";
 import Booking from "../infrastructure/schemas/Booking";
 import Hotel, { normalizeHotelDoc } from "../infrastructure/schemas/Hotel";
+import PartnerProfile from "../infrastructure/schemas/PartnerProfile";
 import { getCachedPlatformSettings } from "../infrastructure/schemas/PlatformSettings";
 import { CreateBookingDTO } from "../domain/dtos/booking";
 import ValidationError from "../domain/errors/validation-error";
 import NotFoundError from "../domain/errors/not-found-error";
 import ForbiddenError from "../domain/errors/forbidden-error";
-import { checkIsAdminRequest } from "../api/middlewares/authorization-middleware";
+import {
+  checkIsAdminRequest,
+  getUserRole,
+} from "../api/middlewares/authorization-middleware";
+import { clerkClient } from "@clerk/express";
 import Offer from "../infrastructure/schemas/Offer";
 import {
   assertRoomAvailability,
@@ -99,6 +104,32 @@ export const createBooking = async (
   next: NextFunction
 ) => {
   try {
+    const userId = (req as any)?.auth?.userId;
+    const role = await getUserRole(req);
+
+    if (role === "admin") {
+      throw new ForbiddenError(
+        "Administrator accounts cannot book hotels. Please use a separate Traveler account to place a reservation."
+      );
+    }
+    if (role === "hotel_partner") {
+      throw new ForbiddenError(
+        "Hotel Partner accounts cannot book hotels. Please sign in with a separate Traveler account to place a reservation."
+      );
+    }
+    if (userId) {
+      try {
+        const clerkUser = await clerkClient.users.getUser(userId);
+        if (clerkUser?.unsafeMetadata?.intendedRole === "hotel_partner") {
+          throw new ForbiddenError(
+            "Hotel Partner accounts cannot book hotels. Please sign in with a separate Traveler account to place a reservation."
+          );
+        }
+      } catch (roleCheckErr) {
+        if (roleCheckErr instanceof ForbiddenError) throw roleCheckErr;
+      }
+    }
+
     const parsed = CreateBookingDTO.safeParse(req.body);
     if (!parsed.success) {
       throw new ValidationError(
@@ -107,7 +138,6 @@ export const createBooking = async (
     }
 
     const data = parsed.data;
-    const userId = (req as any)?.auth?.userId;
 
     const hotelDoc = await Hotel.findById(data.hotelId);
     if (!hotelDoc) {
@@ -130,7 +160,8 @@ export const createBooking = async (
     }
 
     const todayStart = startOfDay(new Date());
-    if (arrival < new Date(todayStart.getTime() - 43_200_000)) {
+    // Allow 14h tolerance so guests in any timezone (UTC-12 to UTC+14) can book same-day check-in
+    if (arrival < new Date(todayStart.getTime() - 50_400_000)) {
       throw new ValidationError("Arrival date cannot be in the past");
     }
     if (departure <= arrival) {
@@ -167,10 +198,9 @@ export const createBooking = async (
     ]);
 
     const holdHours = Math.max(1, Number(platformSettings.paymentHoldHours ?? 12));
-    const maxHoldDate = new Date(Date.now() + holdHours * 3_600_000);
-    const arrivalCutoff = new Date(arrival.getTime() + 12 * 3_600_000);
-    const paymentExpiresAt =
-      maxHoldDate < arrivalCutoff ? maxHoldDate : arrivalCutoff;
+    // Always compute hold expiry from exact UTC now + holdHours so server vs user
+    // timezone differences never clamp same-day bookings into the past.
+    const paymentExpiresAt = new Date(Date.now() + holdHours * 3_600_000);
 
     const { created, adminWhatsappUrl } = await withHotelBookingLock(
       String(hotel._id),
@@ -336,13 +366,12 @@ export const submitPaymentProof = async (
     const paymentReference = String(req.body?.paymentReference || "").trim().slice(0, 120);
     const paymentProofImage = String(req.body?.paymentProofImage || "").trim();
 
-    if (paymentReference.length < 3 && !paymentProofImage) {
+    if (!paymentProofImage) {
       throw new ValidationError(
-        "Please enter your bank transfer reference number or upload a payment slip image."
+        "A bank transfer slip image is required. Please upload a photo or screenshot of your payment slip."
       );
     }
     if (
-      paymentProofImage &&
       !/^(?:https?:\/\/|data:image\/(?:png|jpe?g|webp|gif|avif);base64,)/i.test(
         paymentProofImage
       )
@@ -368,19 +397,70 @@ export const submitPaymentProof = async (
       throw new ValidationError("This booking payment has already been verified.");
     }
 
-    booking.paymentReference = paymentReference || booking.paymentReference;
-    if (paymentProofImage) {
-      booking.paymentProofImage = paymentProofImage;
+    const now = new Date();
+    const isResubmission =
+      booking.paymentStatus === "Resubmission_Required" ||
+      booking.paymentStatus === "Proof_Submitted";
+
+    // Enforce 12-hour deadline for awaiting transfer and rejected-slip resubmissions
+    if (
+      booking.paymentExpiresAt &&
+      new Date(booking.paymentExpiresAt) < now &&
+      booking.paymentStatus !== "Proof_Submitted"
+    ) {
+      booking.status = "Canceled";
+      booking.paymentStatus = "Expired";
+      booking.payoutStatus = "Voided";
+      booking.payoutDueDate = null;
+      booking.commissionStatus = "Waived";
+      booking.canceledBy = "system";
+      booking.cancellationReason =
+        booking.paymentStatus === "Resubmission_Required"
+          ? "Canceled automatically: corrected bank slip was not resubmitted within 12 hours."
+          : "Canceled automatically: unpaid bank transfer hold expired after 12 hours.";
+      await booking.save();
+
+      if (booking.promoCode) {
+        Offer.updateOne(
+          { code: booking.promoCode, usedCount: { $gt: 0 } },
+          { $inc: { usedCount: -1 } }
+        ).catch(() => {});
+      }
+
+      throw new ValidationError(
+        "The 12-hour bank slip submission window has expired and this reservation has been automatically canceled."
+      );
     }
-    booking.paymentProofSubmittedAt = new Date();
+
+    if (booking.paymentStatus === "Resubmission_Required") {
+      booking.paymentReference = paymentReference;
+      booking.paymentProofImage = paymentProofImage || "";
+    } else {
+      booking.paymentReference = paymentReference || booking.paymentReference;
+      if (paymentProofImage) {
+        booking.paymentProofImage = paymentProofImage;
+      }
+    }
+    booking.paymentProofSubmittedAt = now;
+    booking.paymentProofSource = "website";
     booking.paymentStatus = "Proof_Submitted";
+    booking.paymentRejectionReason = "";
+    booking.paymentRejectedAt = null;
+    if (isResubmission) {
+      booking.slipResubmissionCount =
+        (Number(booking.slipResubmissionCount) || 0) + 1;
+    }
     await booking.save();
 
     const adminChannels = await getAdminContactChannels();
     sendBookingEmail({
       to: adminChannels.adminEmail,
-      subject: `Bank Transfer Proof Submitted — ${booking.bookingRef}`,
-      heading: "Guest Submitted Bank Transfer Proof",
+      subject: `${
+        isResubmission ? "Resubmitted Bank Transfer Slip" : "Bank Transfer Proof Submitted"
+      } — ${booking.bookingRef}`,
+      heading: isResubmission
+        ? "Guest Resubmitted Bank Transfer Slip"
+        : "Guest Submitted Bank Transfer Proof",
       bookingRef: booking.bookingRef || String(booking._id),
       hotelName: booking.hotelId?.name || "StayLux Property",
       roomName: booking.roomName || booking.roomType,
@@ -388,15 +468,103 @@ export const submitPaymentProof = async (
       arrivalDate: new Date(booking.arrivalDate),
       departureDate: new Date(booking.departureDate),
       totalPrice: booking.finalAmount || booking.payment,
-      statusLabel: `Proof Submitted (Ref: ${booking.paymentReference || "Slip Uploaded"})`,
+      statusLabel: `${
+        isResubmission ? "Slip Resubmitted" : "Proof Submitted"
+      } (Ref: ${booking.paymentReference || "Slip Uploaded"})`,
       extraNote: `Guest: ${booking.firstName} ${booking.lastName} (${booking.email}, ${booking.phone}). Review & confirm in StayLux Admin Panel.`,
     }).catch((err) =>
       logger.warn("Admin payment proof alert email skipped:", err?.message ?? err)
     );
 
     res.status(200).json({
-      message:
-        "Payment proof submitted! StayLux Admin will verify your bank transfer and send your official confirmation shortly.",
+      message: isResubmission
+        ? "Updated bank transfer slip submitted! StayLux Admin will review and verify shortly."
+        : "Payment proof submitted! StayLux Admin will verify your bank transfer and send your official confirmation shortly.",
+      booking,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const rejectPaymentProofAdmin = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const { id } = req.params;
+    const reason = String(
+      req.body?.reason ||
+        "The uploaded bank slip or transfer reference could not be verified. Please upload the correct transfer receipt."
+    )
+      .trim()
+      .slice(0, 400);
+
+    const booking: any = await Booking.findById(id).populate({
+      path: "hotelId",
+      model: "Hotel",
+      select: "name location",
+    });
+    if (!booking) {
+      throw new NotFoundError("Booking not found");
+    }
+    if (["Canceled", "Expired", "No_Show"].includes(booking.status)) {
+      throw new ValidationError("This reservation is already inactive.");
+    }
+    if (booking.paymentStatus === "Paid" || booking.adminConfirmed) {
+      throw new ValidationError(
+        "Cannot reject a bank slip after payment has already been confirmed."
+      );
+    }
+
+    const platformSettings = await getCachedPlatformSettings();
+    const holdHours = Math.max(1, Number(platformSettings.paymentHoldHours ?? 12));
+    const now = new Date();
+    const resubmissionDeadline = new Date(now.getTime() + holdHours * 3_600_000);
+
+    booking.status = "Pending_Payment";
+    booking.paymentStatus = "Resubmission_Required";
+    booking.adminConfirmed = false;
+    booking.adminConfirmedAt = null;
+    booking.adminConfirmedBy = null;
+    booking.paymentRejectionReason = reason;
+    booking.paymentRejectedAt = now;
+    booking.paymentExpiresAt = resubmissionDeadline;
+    // Clear the invalid slip/reference so guest submits a clean replacement
+    booking.paymentProofImage = "";
+    booking.paymentReference = "";
+    syncCommissionStatusForBooking(booking);
+    await booking.save();
+
+    const adminChannels = await getAdminContactChannels();
+    const supportWaUrl = adminChannels.adminWhatsappDigits
+      ? `https://wa.me/${adminChannels.adminWhatsappDigits}?text=${encodeURIComponent(
+          `Hello StayLux Admin! I am resubmitting my bank transfer slip for booking ${booking.bookingRef}.`
+        )}`
+      : "";
+
+    sendBookingEmail({
+      to: booking.email,
+      subject: `Action Required (${holdHours}h): Resubmit Bank Slip for ${booking.bookingRef}`,
+      heading: `Bank Slip Rejected — Resubmit Within ${holdHours} Hours`,
+      bookingRef: booking.bookingRef || String(booking._id),
+      hotelName: booking.hotelId?.name || "StayLux Property",
+      roomName: booking.roomName || booking.roomType,
+      roomsCount: booking.roomsCount || 1,
+      arrivalDate: new Date(booking.arrivalDate),
+      departureDate: new Date(booking.departureDate),
+      totalPrice: booking.finalAmount || booking.payment,
+      statusLabel: `Resubmission Required (Deadline: ${resubmissionDeadline.toUTCString()})`,
+      whatsappUrl: supportWaUrl,
+      whatsappLabel: "Send Corrected Slip via StayLux Admin WhatsApp",
+      extraNote: `Reason: ${reason} — Please upload your corrected bank slip in My Account → My Bookings (Option 1) or send it via StayLux Admin WhatsApp within ${holdHours} hours, otherwise your booking will be automatically canceled.`,
+    }).catch((err) =>
+      logger.warn("Guest slip rejection email skipped:", err?.message ?? err)
+    );
+
+    res.status(200).json({
+      message: `Bank slip rejected. Guest has ${holdHours} hours to resubmit before automatic cancellation.`,
       booking,
     });
   } catch (error) {
@@ -436,13 +604,19 @@ export const getPartnerBookings = async (
 
     await syncBookingLifecycleStatuses({ hotelId: { $in: hotelIds } });
 
-    const bookings = await Booking.find({ hotelId: { $in: hotelIds } })
-      .populate({ path: "hotelId", model: "Hotel", select: "name location image" })
-      .sort({ createdAt: -1 });
+    const [bookings, adminChannels] = await Promise.all([
+      Booking.find({ hotelId: { $in: hotelIds } })
+        .populate({ path: "hotelId", model: "Hotel", select: "name location image" })
+        .sort({ createdAt: -1 }),
+      getAdminContactChannels(),
+    ]);
 
-    // Strictly mask guest contact details & payment slips on the server
+    // Strictly mask guest contact details & guest payment slips on the server
+    // (Admin's partner payout proof slip IS included for the partner)
     res.status(200).json({
       bookings: bookings.map(sanitizeBookingForPartner),
+      adminWhatsappDigits: adminChannels.adminWhatsappDigits,
+      adminEmail: adminChannels.adminEmail,
     });
   } catch (error) {
     next(error);
@@ -466,7 +640,7 @@ export const getBookingsbyUserId = async (
     await syncBookingLifecycleStatuses({ userId: id });
 
     const [bookings, settings, adminChannels] = await Promise.all([
-      Booking.find({ userId: id })
+      Booking.find({ userId: id, hiddenByGuest: { $ne: true } })
         .populate({
           path: "hotelId",
           model: "Hotel",
@@ -480,9 +654,9 @@ export const getBookingsbyUserId = async (
     res.status(200).json({
       bookings: bookings || [],
       bankDetails: settings.bankDetails,
+      paymentHoldHours: settings.paymentHoldHours,
       freeCancellationDays: settings.freeCancellationDays,
       adminWhatsappDigits: adminChannels.adminWhatsappDigits,
-      adminSupportEmail: adminChannels.adminEmail,
     });
   } catch (error) {
     next(error);
@@ -519,6 +693,11 @@ export const cancelBooking = async (
 
     if (booking.status === "Canceled" || booking.status === "Expired") {
       throw new ValidationError("Booking is already canceled or expired");
+    }
+    if (!adminAllowed && ["Checked_In", "Completed"].includes(booking.status)) {
+      throw new ValidationError(
+        "Checked-in or completed reservations cannot be canceled."
+      );
     }
 
     const settings = await getCachedPlatformSettings();
@@ -672,10 +851,31 @@ export const getAllBookings = async (
 ) => {
   try {
     await syncBookingLifecycleStatuses({});
-    const bookings = await Booking.find()
-      .populate({ path: "hotelId", model: "Hotel" })
-      .sort({ createdAt: -1 });
-    res.status(200).json({ bookings });
+    const [bookings, partnerProfiles] = await Promise.all([
+      Booking.find()
+        .populate({ path: "hotelId", model: "Hotel" })
+        .sort({ createdAt: -1 }),
+      PartnerProfile.find({}, { userId: 1, payoutBankDetails: 1, contactEmail: 1 }).lean(),
+    ]);
+
+    const profileByOwner = new Map<string, any>(
+      (partnerProfiles as any[]).map((p) => [p.userId, p])
+    );
+
+    const enriched = bookings.map((b: any) => {
+      const obj = b.toObject();
+      const hotel = obj.hotelId;
+      const ownerProfile = hotel?.ownerId ? profileByOwner.get(hotel.ownerId) : null;
+      const resolvedBank = hotel?.payoutBankDetails?.accountNumber
+        ? hotel.payoutBankDetails
+        : ownerProfile?.payoutBankDetails || {};
+      return {
+        ...obj,
+        partnerPayoutBankDetails: resolvedBank,
+      };
+    });
+
+    res.status(200).json({ bookings: enriched });
   } catch (error) {
     next(error);
   }
@@ -688,7 +888,14 @@ export const updateBookingStatusAdmin = async (
 ) => {
   try {
     const { id } = req.params;
-    const { status, paymentStatus, adminConfirmed } = req.body;
+    const {
+      status,
+      paymentStatus,
+      adminConfirmed,
+      paymentProofImage,
+      paymentReference,
+      paymentProofSource,
+    } = req.body;
 
     const booking: any = await Booking.findById(id).populate({
       path: "hotelId",
@@ -696,6 +903,27 @@ export const updateBookingStatusAdmin = async (
     });
     if (!booking) {
       throw new NotFoundError("Booking not found");
+    }
+
+    // Allow Admin to manually attach a guest's WhatsApp bank transfer slip & reference
+    if (paymentProofImage !== undefined && String(paymentProofImage).trim()) {
+      const cleanedProof = String(paymentProofImage).trim();
+      if (
+        !/^(?:https?:\/\/|data:image\/(?:png|jpe?g|webp|gif|avif);base64,)/i.test(
+          cleanedProof
+        )
+      ) {
+        throw new ValidationError("Invalid bank transfer slip image format");
+      }
+      booking.paymentProofImage = cleanedProof;
+      booking.paymentProofSubmittedAt = new Date();
+      booking.paymentProofSource =
+        paymentProofSource === "website" ? "website" : "admin_whatsapp";
+      booking.paymentRejectionReason = "";
+      booking.paymentRejectedAt = null;
+    }
+    if (paymentReference !== undefined && String(paymentReference).trim()) {
+      booking.paymentReference = String(paymentReference).trim().slice(0, 120);
     }
 
     const wasConfirmed =
@@ -755,6 +983,11 @@ export const updateBookingStatusAdmin = async (
     }
 
     if (isNowConfirming) {
+      if (!booking.paymentProofImage) {
+        throw new ValidationError(
+          "A guest bank transfer slip image is required before confirming payment. If the guest sent their slip via WhatsApp, upload that bank slip image while confirming."
+        );
+      }
       booking.status =
         status && ["Checked_In", "Completed", "Ongoing"].includes(status)
           ? status
@@ -764,6 +997,8 @@ export const updateBookingStatusAdmin = async (
       booking.adminConfirmedAt = booking.adminConfirmedAt || new Date();
       booking.adminConfirmedBy = adminUserId;
       booking.confirmedAt = booking.confirmedAt || new Date();
+      booking.paymentRejectionReason = "";
+      booking.paymentRejectedAt = null;
 
       const settings = await getCachedPlatformSettings();
       const confirmedFinalAmt = parseMoney(booking.finalAmount ?? booking.payment);
@@ -793,11 +1028,23 @@ export const updateBookingStatusAdmin = async (
       adminConfirmed === false ||
       status === "Pending_Payment" ||
       paymentStatus === "Awaiting_Bank_Transfer" ||
+      paymentStatus === "Resubmission_Required" ||
       isInactiveTarget
     ) {
       booking.adminConfirmed = false;
       booking.adminConfirmedAt = null;
       booking.adminConfirmedBy = null;
+      if (paymentStatus === "Resubmission_Required") {
+        const settings = await getCachedPlatformSettings();
+        const holdHours = Math.max(1, Number(settings.paymentHoldHours ?? 12));
+        booking.status = "Pending_Payment";
+        booking.paymentExpiresAt = new Date(Date.now() + holdHours * 3_600_000);
+        booking.paymentRejectedAt = new Date();
+        if (!booking.paymentRejectionReason) {
+          booking.paymentRejectionReason =
+            "Please upload a clear, valid bank transfer slip matching the exact booking amount within 12 hours.";
+        }
+      }
       if (booking.payoutStatus !== "Paid_To_Hotel") {
         booking.payoutStatus = isInactiveTarget ? "Voided" : "Pending_Payment";
       }
@@ -973,6 +1220,49 @@ export const markBookingRefundedAdmin = async (
     res.status(200).json({
       message: `Refund marked complete (Ref: ${refundReference}) and guest notified`,
       booking,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const deleteOldBookingUser = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => {
+  try {
+    const { id } = req.params;
+    const userId = (req as any)?.auth?.userId;
+
+    const booking: any = await Booking.findById(id);
+    if (!booking) {
+      throw new NotFoundError("Booking not found");
+    }
+    if (booking.userId !== userId) {
+      throw new ForbiddenError("You can only delete your own old bookings");
+    }
+
+    const isOldStatus = ["Completed", "Canceled", "Expired", "No_Show"].includes(
+      booking.status
+    );
+    if (!isOldStatus) {
+      throw new ValidationError(
+        "Active or upcoming bookings cannot be deleted. Please cancel eligible bookings first."
+      );
+    }
+    if (booking.refundStatus === "Refund_Pending") {
+      throw new ValidationError(
+        "This booking has a bank refund in progress and can be deleted once the refund is completed."
+      );
+    }
+
+    booking.hiddenByGuest = true;
+    await booking.save();
+
+    res.status(200).json({
+      message: `Removed old booking ${booking.bookingRef || id} from your history.`,
+      bookingId: String(booking._id),
     });
   } catch (error) {
     next(error);

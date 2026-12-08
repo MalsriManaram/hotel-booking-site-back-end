@@ -23,6 +23,7 @@ export const VALID_BOOKING_STATUSES = [
 export const VALID_PAYMENT_STATUSES = [
   "Awaiting_Bank_Transfer",
   "Proof_Submitted",
+  "Resubmission_Required",
   "Paid",
   "Refunded",
   "Expired",
@@ -424,9 +425,101 @@ export function syncCommissionStatusForBooking(booking: any) {
   }
 }
 
+export async function expireOverdueUnpaidBookings(
+  filter: Record<string, any> = {}
+) {
+  const now = new Date();
+  const overdueQuery = {
+    ...filter,
+    status: { $in: ["Pending_Payment", "Pending_Confirmation"] },
+    paymentStatus: {
+      $in: [
+        "Awaiting_Bank_Transfer",
+        "Resubmission_Required",
+        "Pending_WhatsApp",
+      ],
+    },
+    paymentExpiresAt: { $ne: null, $lt: now },
+  };
+
+  const overdueDocs: any[] = await Booking.find(overdueQuery)
+    .select("_id paymentStatus promoCode")
+    .lean();
+
+  if (overdueDocs.length === 0) return 0;
+
+  const resubmissionIds = overdueDocs
+    .filter((b) => b.paymentStatus === "Resubmission_Required")
+    .map((b) => b._id);
+  const initialHoldIds = overdueDocs
+    .filter((b) => b.paymentStatus !== "Resubmission_Required")
+    .map((b) => b._id);
+
+  const updates: Promise<any>[] = [];
+
+  if (resubmissionIds.length > 0) {
+    updates.push(
+      Booking.updateMany(
+        { _id: { $in: resubmissionIds } },
+        {
+          $set: {
+            status: "Canceled",
+            paymentStatus: "Expired",
+            payoutStatus: "Voided",
+            payoutDueDate: null,
+            commissionStatus: "Waived",
+            canceledBy: "system",
+            cancellationReason:
+              "Canceled automatically: corrected bank slip was not resubmitted within 12 hours.",
+          },
+        }
+      )
+    );
+  }
+
+  if (initialHoldIds.length > 0) {
+    updates.push(
+      Booking.updateMany(
+        { _id: { $in: initialHoldIds } },
+        {
+          $set: {
+            status: "Canceled",
+            paymentStatus: "Expired",
+            payoutStatus: "Voided",
+            payoutDueDate: null,
+            commissionStatus: "Waived",
+            canceledBy: "system",
+            cancellationReason:
+              "Canceled automatically: unpaid bank transfer hold expired after 12 hours.",
+          },
+        }
+      )
+    );
+  }
+
+  // Release promo code redemption counts for auto-canceled unpaid holds
+  const promoCounts: Record<string, number> = {};
+  for (const doc of overdueDocs) {
+    if (doc.promoCode) {
+      promoCounts[doc.promoCode] = (promoCounts[doc.promoCode] || 0) + 1;
+    }
+  }
+  for (const [code, qty] of Object.entries(promoCounts)) {
+    updates.push(
+      Offer.updateOne(
+        { code, usedCount: { $gte: qty } },
+        { $inc: { usedCount: -qty } }
+      ).catch(() => {})
+    );
+  }
+
+  await Promise.all(updates);
+  return overdueDocs.length;
+}
+
 /**
  * Synchronizes booking lifecycle transitions & hardens financial invariants without external cron:
- * 1. Expires unpaid bank transfer holds (releasing held rooms automatically)
+ * 1. Cancels unpaid bank transfer holds & un-resubmitted rejected slips past paymentExpiresAt (releasing held rooms automatically)
  * 2. Marks past active stays Completed
  * 3. Voids payouts for canceled/expired/refunded OR zero-amount ($0) bookings (never Overdue!)
  * 4. Keeps unpaid bookings in Pending_Payment (never Payable/Overdue!)
@@ -439,26 +532,8 @@ export async function syncBookingLifecycleStatuses(
   const now = new Date();
 
   await Promise.all([
-    // 1. Expire unpaid holds past paymentExpiresAt
-    Booking.updateMany(
-      {
-        ...filter,
-        status: { $in: ["Pending_Payment", "Pending_Confirmation"] },
-        paymentStatus: { $in: ["Awaiting_Bank_Transfer", "Pending_WhatsApp"] },
-        paymentExpiresAt: { $ne: null, $lt: now },
-      },
-      {
-        $set: {
-          status: "Expired",
-          paymentStatus: "Expired",
-          payoutStatus: "Voided",
-          payoutDueDate: null,
-          commissionStatus: "Waived",
-          canceledBy: "system",
-          cancellationReason: "Unpaid bank transfer hold expired automatically",
-        },
-      }
-    ),
+    // 1. Cancel unpaid holds & overdue slip resubmissions past paymentExpiresAt
+    expireOverdueUnpaidBookings(filter),
     // 2. Mark past confirmed/checked-in stays Completed
     Booking.updateMany(
       {
@@ -587,8 +662,12 @@ export function sanitizeBookingForPartner(doc: any) {
     payoutDueDate: b.payoutDueDate || null,
     payoutPaidAt: b.payoutPaidAt || null,
     payoutReference: b.payoutReference || "",
+    payoutProofImage: b.payoutProofImage || "",
+    payoutProofNote: b.payoutProofNote || "",
     payoutReminderCount: b.payoutReminderCount || 0,
     lastPayoutReminderAt: b.lastPayoutReminderAt || null,
+    payoutDisputeNote: b.payoutDisputeNote || "",
+    payoutMessages: Array.isArray(b.payoutMessages) ? b.payoutMessages : [],
     canceledBy: b.canceledBy || null,
     cancellationReason: b.cancellationReason || "",
     createdAt: b.createdAt,

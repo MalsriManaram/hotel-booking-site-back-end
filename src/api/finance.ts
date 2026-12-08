@@ -3,6 +3,7 @@ import {
   getPublicBankDetails,
   getPartnerFinanceSummary,
   sendPartnerPayoutReminder,
+  replyPartnerPayoutMessageAdmin,
   getAdminFinanceSummary,
   updatePlatformCommissionSettings,
   updateAdminBankAndPayoutSettings,
@@ -74,6 +75,14 @@ financeRouter
     isAuthenticated,
     isAdmin,
     settleSingleBookingCommission
+  );
+financeRouter
+  .route("/admin/bookings/:id/payout-reply")
+  .post(
+    validateObjectId("id"),
+    isAuthenticated,
+    isAdmin,
+    replyPartnerPayoutMessageAdmin
   );
 
 export default financeRouter;

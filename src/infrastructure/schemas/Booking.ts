@@ -163,6 +163,15 @@ const bookingSchema = new mongoose.Schema(
       type: String,
       default: "",
     },
+    payoutProofImage: {
+      type: String,
+      default: "",
+    },
+    payoutProofNote: {
+      type: String,
+      default: "",
+      trim: true,
+    },
     payoutReminderCount: {
       type: Number,
       default: 0,
@@ -174,6 +183,21 @@ const bookingSchema = new mongoose.Schema(
     payoutDisputeNote: {
       type: String,
       default: "",
+    },
+    payoutMessages: {
+      type: [
+        {
+          senderRole: {
+            type: String,
+            enum: ["partner", "admin"],
+            required: true,
+          },
+          senderName: { type: String, default: "" },
+          message: { type: String, required: true, trim: true },
+          createdAt: { type: Date, default: Date.now },
+        },
+      ],
+      default: [],
     },
     payment: {
       type: String,
@@ -189,6 +213,7 @@ const bookingSchema = new mongoose.Schema(
       enum: [
         "Awaiting_Bank_Transfer",
         "Proof_Submitted",
+        "Resubmission_Required",
         "Paid",
         "Refunded",
         "Expired",
@@ -197,7 +222,7 @@ const bookingSchema = new mongoose.Schema(
       ],
       default: "Awaiting_Bank_Transfer",
     },
-    // 12-hour unpaid hold deadline & guest bank transfer proof
+    // 12-hour unpaid hold / slip resubmission deadline & guest bank transfer proof
     paymentExpiresAt: {
       type: Date,
       default: null,
@@ -215,6 +240,25 @@ const bookingSchema = new mongoose.Schema(
     paymentProofSubmittedAt: {
       type: Date,
       default: null,
+    },
+    paymentProofSource: {
+      type: String,
+      enum: ["website", "admin_whatsapp", ""],
+      default: "",
+    },
+    paymentRejectionReason: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+    paymentRejectedAt: {
+      type: Date,
+      default: null,
+    },
+    slipResubmissionCount: {
+      type: Number,
+      default: 0,
+      min: 0,
     },
     // Admin WhatsApp link (never routed to hotel partner)
     whatsappTargetNumber: {
@@ -290,6 +334,13 @@ const bookingSchema = new mongoose.Schema(
     refundedAt: {
       type: Date,
       default: null,
+    },
+    // Soft-delete flag so guests can remove old Completed/Canceled/Expired bookings
+    // from My Bookings without breaking Admin or Hotel Partner financial audit ledgers.
+    hiddenByGuest: {
+      type: Boolean,
+      default: false,
+      index: true,
     },
   },
   { timestamps: true }

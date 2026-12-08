@@ -21,6 +21,9 @@ bookingRouter
     .post(promoValidateLimiter, booking_1.validatePromoEndpoint);
 bookingRouter.route("/cancel").post(authentication_middleware_1.isAuthenticated, booking_1.cancelBooking);
 bookingRouter
+    .route("/user/:id")
+    .delete((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, booking_1.deleteOldBookingUser);
+bookingRouter
     .route("/:id/payment-proof")
     .post((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, booking_1.submitPaymentProof);
 // Hotel Partner bookings route (strictly read-only & privacy-masked)
@@ -34,6 +37,9 @@ bookingRouter.route("/users/:id").get(authentication_middleware_1.isAuthenticate
 bookingRouter
     .route("/:id/status")
     .patch((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, booking_1.updateBookingStatusAdmin);
+bookingRouter
+    .route("/:id/reject-slip")
+    .patch((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, booking_1.rejectPaymentProofAdmin);
 bookingRouter
     .route("/:id/refund")
     .patch((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, booking_1.markBookingRefundedAdmin);

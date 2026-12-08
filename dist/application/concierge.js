@@ -131,7 +131,7 @@ const conciergeChat = async (req, res, next) => {
         if (/whatsapp|payment|pay\b|card|cancel|refund|policy/i.test(lower) &&
             !/recommend|best|compare|itinerary|hotel in/i.test(lower)) {
             res.status(200).json({
-                reply: "StayLux uses Bank Transfer Only through our verified StayLux Admin account (no pay-at-hotel). Submitting a booking holds your room for 12 hours with an `SLX-...` reference—send your transfer slip via StayLux Admin WhatsApp, Email, or My Bookings, and our team manually verifies and sends your official confirmation email. Paid bookings can be canceled for a bank refund up to 7 days before arrival.",
+                reply: "StayLux uses Bank Transfer Only through our verified StayLux Admin account (no pay-at-hotel). Submitting a booking holds your room for 12 hours with an `SLX-...` reference—submit your transfer slip via Option 1 (in-app upload in My Bookings) or StayLux Admin WhatsApp. If a wrong slip is uploaded, you have 12 hours to resubmit before automatic cancellation. Paid bookings can be canceled for a bank refund up to 7 days before arrival.",
                 provider: "local-fast-path",
                 recommendedHotels: [],
             });
