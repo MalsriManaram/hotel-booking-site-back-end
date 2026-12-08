@@ -9,6 +9,7 @@ exports.evaluatePromoCode = evaluatePromoCode;
 exports.generateBookingRef = generateBookingRef;
 exports.buildAdminPaymentProofWhatsAppLink = buildAdminPaymentProofWhatsAppLink;
 exports.buildAdminGuestConfirmationWhatsAppLink = buildAdminGuestConfirmationWhatsAppLink;
+exports.parseMoney = parseMoney;
 exports.computePayoutSchedule = computePayoutSchedule;
 exports.sendBookingEmail = sendBookingEmail;
 exports.syncCommissionStatusForBooking = syncCommissionStatusForBooking;
@@ -212,20 +213,38 @@ function buildAdminGuestConfirmationWhatsAppLink(params) {
     ];
     return `https://wa.me/${cleanDigits}?text=${encodeURIComponent(lines.join("\n"))}`;
 }
-function computePayoutSchedule(arrivalDate, settings) {
+function parseMoney(value) {
+    if (typeof value === "number") {
+        return Number.isFinite(value) ? Math.max(0, Math.round(value * 100) / 100) : 0;
+    }
+    if (typeof value === "string") {
+        const cleaned = value.replace(/[^0-9.-]/g, "");
+        const parsed = Number.parseFloat(cleaned);
+        return Number.isFinite(parsed) ? Math.max(0, Math.round(parsed * 100) / 100) : 0;
+    }
+    return 0;
+}
+function computePayoutSchedule(arrivalDate, settings, confirmedAt) {
+    const now = confirmedAt ? new Date(confirmedAt) : new Date();
+    const cycleHours = Math.max(1, Number(settings.payoutCycleHours ?? 24));
     const arrival = new Date(arrivalDate);
-    const release = new Date(arrival);
+    const release = new Date(now);
     if (settings.payoutReleaseRule === "after_checkin") {
+        release.setTime(arrival.getTime());
         release.setDate(release.getDate() + 1);
     }
-    else {
+    else if (settings.payoutReleaseRule === "after_cancel_cutoff") {
         // Release 1 day after the guest's free cancellation cutoff closes
         const offsetDays = Math.max(0, Number(settings.freeCancellationDays ?? 7) - 1);
+        release.setTime(arrival.getTime());
         release.setDate(release.getDate() - offsetDays);
     }
-    const due = new Date(release);
-    due.setDate(due.getDate() + Math.max(1, Number(settings.payoutGraceDays ?? 3)));
-    const now = new Date();
+    else {
+        // Default "within_24h": Admin remits verified hotel partner net payouts every 24h
+        release.setTime(now.getTime());
+    }
+    // Due every 24h (configurable via payoutCycleHours) from release timestamp
+    const due = new Date(release.getTime() + cycleHours * 3600000);
     const initialPayoutStatus = release <= now ? "Payable" : "Escrow_Held";
     return {
         payoutReleaseDate: release,
@@ -274,8 +293,13 @@ async function sendBookingEmail(opts) {
     });
 }
 function syncCommissionStatusForBooking(booking) {
+    const netAmt = parseMoney(booking.hotelNetAmount);
+    const finalAmt = parseMoney(booking.finalAmount ?? booking.payment);
+    const isInactive = ["Canceled", "No_Show", "Expired"].includes(booking.status) ||
+        ["Refund_Pending", "Refunded"].includes(booking.refundStatus) ||
+        booking.paymentStatus === "Refunded";
     if (booking.commissionStatus !== "Paid") {
-        if (["Canceled", "No_Show", "Expired"].includes(booking.status)) {
+        if (isInactive || finalAmt <= 0) {
             booking.commissionStatus = "Waived";
         }
         else if (["Confirmed", "Checked_In", "Completed", "Ongoing"].includes(booking.status)) {
@@ -286,21 +310,29 @@ function syncCommissionStatusForBooking(booking) {
         }
     }
     if (booking.payoutStatus !== "Paid_To_Hotel") {
-        if (["Canceled", "No_Show", "Expired"].includes(booking.status)) {
+        if (isInactive || finalAmt <= 0 || netAmt <= 0) {
             booking.payoutStatus = "Voided";
+            booking.payoutDueDate = null;
+        }
+        else if (booking.paymentStatus !== "Paid" &&
+            booking.adminConfirmed !== true) {
+            booking.payoutStatus = "Pending_Payment";
         }
     }
 }
 /**
- * Synchronizes booking lifecycle transitions cleanly without external cron:
- * 1. Expires unpaid 12h bank transfer holds (releasing held rooms automatically)
+ * Synchronizes booking lifecycle transitions & hardens financial invariants without external cron:
+ * 1. Expires unpaid bank transfer holds (releasing held rooms automatically)
  * 2. Marks past active stays Completed
- * 3. Promotes Escrow_Held -> Payable once payoutReleaseDate passes
- * 4. Flags Payable -> Overdue once payoutDueDate passes
+ * 3. Voids payouts for canceled/expired/refunded OR zero-amount ($0) bookings (never Overdue!)
+ * 4. Keeps unpaid bookings in Pending_Payment (never Payable/Overdue!)
+ * 5. Promotes Escrow_Held -> Payable once payoutReleaseDate passes (only for paid, net > 0 bookings)
+ * 6. Flags Payable -> Overdue once the 24h payoutDueDate passes (only for paid, net > 0 bookings)
  */
 async function syncBookingLifecycleStatuses(filter) {
     const now = new Date();
     await Promise.all([
+        // 1. Expire unpaid holds past paymentExpiresAt
         Booking_1.default.updateMany({
             ...filter,
             status: { $in: ["Pending_Payment", "Pending_Confirmation"] },
@@ -311,23 +343,78 @@ async function syncBookingLifecycleStatuses(filter) {
                 status: "Expired",
                 paymentStatus: "Expired",
                 payoutStatus: "Voided",
+                payoutDueDate: null,
                 commissionStatus: "Waived",
                 canceledBy: "system",
                 cancellationReason: "Unpaid bank transfer hold expired automatically",
             },
         }),
+        // 2. Mark past confirmed/checked-in stays Completed
         Booking_1.default.updateMany({
             ...filter,
             status: { $in: ["Ongoing", "Confirmed", "Checked_In"] },
             departureDate: { $lt: now },
         }, { $set: { status: "Completed" } }),
+        // 3a. Void payout on ANY canceled, no-show, expired, or refunded booking
         Booking_1.default.updateMany({
             ...filter,
+            payoutStatus: { $nin: ["Voided", "Paid_To_Hotel"] },
+            $or: [
+                { status: { $in: ["Canceled", "No_Show", "Expired"] } },
+                { refundStatus: { $in: ["Refund_Pending", "Refunded"] } },
+                { paymentStatus: "Refunded" },
+            ],
+        }, {
+            $set: {
+                payoutStatus: "Voided",
+                payoutDueDate: null,
+                commissionStatus: "Waived",
+            },
+        }),
+        // 3b. Never mark $0 bookings as Escrow_Held, Payable, or Overdue
+        Booking_1.default.updateMany({
+            ...filter,
+            payoutStatus: { $in: ["Escrow_Held", "Payable", "Overdue"] },
+            $or: [
+                { hotelNetAmount: { $lte: 0 } },
+                { finalAmount: { $lte: 0 } },
+            ],
+        }, {
+            $set: {
+                payoutStatus: "Voided",
+                payoutDueDate: null,
+            },
+        }),
+        // 4. Never allow unpaid active bookings into Escrow_Held/Payable/Overdue
+        Booking_1.default.updateMany({
+            ...filter,
+            status: { $nin: ["Canceled", "No_Show", "Expired"] },
+            paymentStatus: { $ne: "Paid" },
+            adminConfirmed: { $ne: true },
+            payoutStatus: { $in: ["Escrow_Held", "Payable", "Overdue"] },
+        }, {
+            $set: {
+                payoutStatus: "Pending_Payment",
+                payoutDueDate: null,
+            },
+        }),
+        // 5. Promote Escrow_Held -> Payable when release date arrives (strictly paid, active, net > 0)
+        Booking_1.default.updateMany({
+            ...filter,
+            status: { $nin: ["Canceled", "No_Show", "Expired"] },
+            refundStatus: { $nin: ["Refund_Pending", "Refunded"] },
+            hotelNetAmount: { $gt: 0 },
+            finalAmount: { $gt: 0 },
             payoutStatus: "Escrow_Held",
             payoutReleaseDate: { $ne: null, $lte: now },
         }, { $set: { payoutStatus: "Payable" } }),
+        // 6. Promote Payable -> Overdue once 24h payoutDueDate passes (strictly paid, active, net > 0)
         Booking_1.default.updateMany({
             ...filter,
+            status: { $nin: ["Canceled", "No_Show", "Expired"] },
+            refundStatus: { $nin: ["Refund_Pending", "Refunded"] },
+            hotelNetAmount: { $gt: 0 },
+            finalAmount: { $gt: 0 },
             payoutStatus: "Payable",
             payoutDueDate: { $ne: null, $lt: now },
         }, { $set: { payoutStatus: "Overdue" } }),

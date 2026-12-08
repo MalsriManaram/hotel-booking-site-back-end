@@ -24,6 +24,7 @@ import {
   evaluatePromoCode,
   generateBookingRef,
   getAdminContactChannels,
+  parseMoney,
   sanitizeBookingForPartner,
   sendBookingEmail,
   syncBookingLifecycleStatuses,
@@ -765,14 +766,22 @@ export const updateBookingStatusAdmin = async (
       booking.confirmedAt = booking.confirmedAt || new Date();
 
       const settings = await getCachedPlatformSettings();
-      if (
+      const confirmedFinalAmt = parseMoney(booking.finalAmount ?? booking.payment);
+      const confirmedNetAmt = parseMoney(booking.hotelNetAmount);
+
+      if (confirmedFinalAmt <= 0 || confirmedNetAmt <= 0) {
+        // Never schedule or mark a $0 booking as Payable or Overdue
+        booking.payoutStatus = "Voided";
+        booking.payoutDueDate = null;
+      } else if (
         !booking.payoutReleaseDate ||
         booking.payoutStatus === "Pending_Payment" ||
         booking.payoutStatus === "Voided"
       ) {
         const schedule = computePayoutSchedule(
           new Date(booking.arrivalDate),
-          settings
+          settings,
+          booking.adminConfirmedAt || new Date()
         );
         booking.payoutReleaseDate = schedule.payoutReleaseDate;
         booking.payoutDueDate = schedule.payoutDueDate;

@@ -606,10 +606,17 @@ const updateBookingStatusAdmin = async (req, res, next) => {
             booking.adminConfirmedBy = adminUserId;
             booking.confirmedAt = booking.confirmedAt || new Date();
             const settings = await (0, PlatformSettings_1.getCachedPlatformSettings)();
-            if (!booking.payoutReleaseDate ||
+            const confirmedFinalAmt = (0, booking_helpers_1.parseMoney)(booking.finalAmount ?? booking.payment);
+            const confirmedNetAmt = (0, booking_helpers_1.parseMoney)(booking.hotelNetAmount);
+            if (confirmedFinalAmt <= 0 || confirmedNetAmt <= 0) {
+                // Never schedule or mark a $0 booking as Payable or Overdue
+                booking.payoutStatus = "Voided";
+                booking.payoutDueDate = null;
+            }
+            else if (!booking.payoutReleaseDate ||
                 booking.payoutStatus === "Pending_Payment" ||
                 booking.payoutStatus === "Voided") {
-                const schedule = (0, booking_helpers_1.computePayoutSchedule)(new Date(booking.arrivalDate), settings);
+                const schedule = (0, booking_helpers_1.computePayoutSchedule)(new Date(booking.arrivalDate), settings, booking.adminConfirmedAt || new Date());
                 booking.payoutReleaseDate = schedule.payoutReleaseDate;
                 booking.payoutDueDate = schedule.payoutDueDate;
                 if (booking.payoutStatus !== "Paid_To_Hotel") {

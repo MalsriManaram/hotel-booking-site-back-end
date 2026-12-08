@@ -17,33 +17,42 @@ function round2(n) {
     return Math.round((Number(n) || 0) * 100) / 100;
 }
 function getBookingFinancials(b, fallbackRate) {
-    const finalAmt = Number(b.finalAmount ?? b.payment) || 0;
+    const finalAmt = (0, booking_helpers_1.parseMoney)(b.finalAmount ?? b.payment);
     const rate = b.commissionRate !== undefined && b.commissionRate !== null
         ? Number(b.commissionRate)
         : fallbackRate;
-    const commAmt = b.commissionAmount !== undefined &&
-        b.commissionAmount !== null &&
-        b.commissionAmount > 0
-        ? Number(b.commissionAmount)
-        : round2((finalAmt * rate) / 100);
-    const netAmt = b.hotelNetAmount !== undefined &&
-        b.hotelNetAmount !== null &&
-        b.hotelNetAmount > 0
-        ? Number(b.hotelNetAmount)
-        : round2(Math.max(0, finalAmt - commAmt));
+    const commAmt = finalAmt <= 0
+        ? 0
+        : b.commissionAmount !== undefined &&
+            b.commissionAmount !== null &&
+            Number(b.commissionAmount) > 0
+            ? round2(Number(b.commissionAmount))
+            : round2((finalAmt * rate) / 100);
+    const netAmt = finalAmt <= 0
+        ? 0
+        : b.hotelNetAmount !== undefined &&
+            b.hotelNetAmount !== null &&
+            Number(b.hotelNetAmount) > 0
+            ? round2(Number(b.hotelNetAmount))
+            : round2(Math.max(0, finalAmt - commAmt));
+    const isCanceledOrRefunded = ["Canceled", "No_Show", "Expired"].includes(b.status) ||
+        ["Refund_Pending", "Refunded"].includes(b.refundStatus) ||
+        b.paymentStatus === "Refunded";
+    const isPaid = b.paymentStatus === "Paid" || b.adminConfirmed === true;
     let payoutStatus = b.payoutStatus || "";
-    if (!payoutStatus) {
-        if (["Canceled", "No_Show", "Expired"].includes(b.status)) {
+    // Enforce strict financial invariants on read:
+    // 1) Never allow Canceled/Expired/Refunded or $0 bookings to show Payable/Overdue/Pending_Payment
+    // 2) Never allow unpaid active bookings to show Escrow_Held/Payable/Overdue
+    if (payoutStatus !== "Paid_To_Hotel") {
+        if (isCanceledOrRefunded || finalAmt <= 0 || netAmt <= 0) {
             payoutStatus = "Voided";
         }
-        else if (b.commissionStatus === "Paid") {
-            payoutStatus = "Paid_To_Hotel";
-        }
-        else if (["Confirmed", "Checked_In", "Ongoing", "Completed"].includes(b.status)) {
-            payoutStatus = "Payable";
-        }
-        else {
+        else if (!isPaid) {
             payoutStatus = "Pending_Payment";
+        }
+        else if (!payoutStatus || payoutStatus === "Pending_Payment") {
+            payoutStatus =
+                b.commissionStatus === "Paid" ? "Paid_To_Hotel" : "Payable";
         }
     }
     return { finalAmt, rate, commAmt, netAmt, payoutStatus };
@@ -59,6 +68,7 @@ const getPublicBankDetails = async (_req, res, next) => {
             paymentHoldHours: settings.paymentHoldHours,
             freeCancellationDays: settings.freeCancellationDays,
             payoutReleaseRule: settings.payoutReleaseRule,
+            payoutCycleHours: settings.payoutCycleHours,
             payoutGraceDays: settings.payoutGraceDays,
             adminWhatsappDigits: adminChannels.adminWhatsappDigits,
             adminSupportEmail: adminChannels.adminEmail,
@@ -233,6 +243,10 @@ const sendPartnerPayoutReminder = async (req, res, next) => {
         if (!["Payable", "Overdue"].includes(booking.payoutStatus)) {
             throw new validation_error_1.default("Payout reminders can only be sent once a booking payout is Payable or Overdue.");
         }
+        if ((0, booking_helpers_1.parseMoney)(booking.hotelNetAmount) <= 0 ||
+            (0, booking_helpers_1.parseMoney)(booking.finalAmount ?? booking.payment) <= 0) {
+            throw new validation_error_1.default("Zero-amount bookings do not have a payable hotel payout.");
+        }
         // Throttle to 1 reminder per 12 hours per booking to prevent spam
         if (booking.lastPayoutReminderAt &&
             Date.now() - new Date(booking.lastPayoutReminderAt).getTime() <
@@ -395,6 +409,7 @@ const getAdminFinanceSummary = async (_req, res, next) => {
             paymentHoldHours: settings.paymentHoldHours,
             freeCancellationDays: settings.freeCancellationDays,
             payoutReleaseRule: settings.payoutReleaseRule,
+            payoutCycleHours: settings.payoutCycleHours,
             payoutGraceDays: settings.payoutGraceDays,
             totals: {
                 grossCollected: round2(grossCollected),
@@ -438,7 +453,7 @@ exports.updatePlatformCommissionSettings = updatePlatformCommissionSettings;
 const updateAdminBankAndPayoutSettings = async (req, res, next) => {
     try {
         const settings = await (0, PlatformSettings_1.getPlatformSettings)();
-        const { bankDetails, paymentHoldHours, freeCancellationDays, payoutReleaseRule, payoutGraceDays, } = req.body || {};
+        const { bankDetails, paymentHoldHours, freeCancellationDays, payoutReleaseRule, payoutCycleHours, payoutGraceDays, } = req.body || {};
         if (bankDetails && typeof bankDetails === "object") {
             settings.bankDetails = {
                 bankName: String(bankDetails.bankName || "").trim().slice(0, 120),
@@ -464,10 +479,17 @@ const updateAdminBankAndPayoutSettings = async (req, res, next) => {
             settings.freeCancellationDays = Math.floor(d);
         }
         if (payoutReleaseRule !== undefined) {
-            if (!["after_cancel_cutoff", "after_checkin"].includes(payoutReleaseRule)) {
-                throw new validation_error_1.default("payoutReleaseRule must be after_cancel_cutoff or after_checkin");
+            if (!["within_24h", "after_cancel_cutoff", "after_checkin"].includes(payoutReleaseRule)) {
+                throw new validation_error_1.default("payoutReleaseRule must be within_24h, after_cancel_cutoff, or after_checkin");
             }
             settings.payoutReleaseRule = payoutReleaseRule;
+        }
+        if (payoutCycleHours !== undefined) {
+            const ch = Number(payoutCycleHours);
+            if (!Number.isFinite(ch) || ch < 1 || ch > 720) {
+                throw new validation_error_1.default("payoutCycleHours must be between 1 and 720");
+            }
+            settings.payoutCycleHours = Math.floor(ch);
         }
         if (payoutGraceDays !== undefined) {
             const g = Number(payoutGraceDays);
@@ -485,6 +507,7 @@ const updateAdminBankAndPayoutSettings = async (req, res, next) => {
             paymentHoldHours: settings.paymentHoldHours,
             freeCancellationDays: settings.freeCancellationDays,
             payoutReleaseRule: settings.payoutReleaseRule,
+            payoutCycleHours: settings.payoutCycleHours,
             payoutGraceDays: settings.payoutGraceDays,
         });
     }
@@ -546,6 +569,20 @@ const settleSingleBookingCommission = async (req, res, next) => {
         if (!booking) {
             throw new not_found_error_1.default("Booking not found");
         }
+        const netAmt = (0, booking_helpers_1.parseMoney)(booking.hotelNetAmount);
+        const finalAmt = (0, booking_helpers_1.parseMoney)(booking.finalAmount ?? booking.payment);
+        if (payoutStatus === "Paid_To_Hotel") {
+            if (netAmt <= 0 || finalAmt <= 0) {
+                throw new validation_error_1.default("Cannot mark a $0 booking as paid to hotel.");
+            }
+            if (["Canceled", "No_Show", "Expired"].includes(booking.status) ||
+                ["Refund_Pending", "Refunded"].includes(booking.refundStatus)) {
+                throw new validation_error_1.default("Cannot send a hotel payout for a canceled or refunded reservation.");
+            }
+            if (booking.paymentStatus !== "Paid" && !booking.adminConfirmed) {
+                throw new validation_error_1.default("Verify the guest's bank transfer before settling the hotel partner payout.");
+            }
+        }
         booking.payoutStatus = payoutStatus;
         if (payoutStatus === "Paid_To_Hotel") {
             booking.payoutPaidAt = new Date();
@@ -598,7 +635,15 @@ const settleHotelDueCommissions = async (req, res, next) => {
         if (!hotel) {
             throw new not_found_error_1.default("Hotel not found");
         }
-        const result = await Booking_1.default.updateMany({ hotelId, payoutStatus: { $in: ["Payable", "Overdue"] } }, {
+        await (0, booking_helpers_1.syncBookingLifecycleStatuses)({ hotelId });
+        const result = await Booking_1.default.updateMany({
+            hotelId,
+            status: { $nin: ["Canceled", "No_Show", "Expired"] },
+            refundStatus: { $nin: ["Refund_Pending", "Refunded"] },
+            hotelNetAmount: { $gt: 0 },
+            finalAmount: { $gt: 0 },
+            payoutStatus: { $in: ["Payable", "Overdue"] },
+        }, {
             $set: {
                 payoutStatus: "Paid_To_Hotel",
                 payoutPaidAt: new Date(),
@@ -608,6 +653,9 @@ const settleHotelDueCommissions = async (req, res, next) => {
                 settlementReference: payoutReference,
             },
         });
+        if (result.modifiedCount === 0) {
+            throw new validation_error_1.default(`No payable or overdue non-zero net payouts found for ${hotel.name}.`);
+        }
         res.status(200).json({
             message: `Marked ${result.modifiedCount} payable/overdue hotel payout(s) as transferred for ${hotel.name}`,
             modifiedCount: result.modifiedCount,

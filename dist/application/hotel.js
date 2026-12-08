@@ -401,10 +401,14 @@ const getAdminDashboardStats = async (_req, res, next) => {
         let overduePayoutCount = 0;
         for (const b of bookings) {
             const amount = Number(b.finalAmount ?? b.payment) || 0;
-            if (b.refundStatus === "Refund_Pending") {
+            const netAmt = Number(b.hotelNetAmount) || 0;
+            if (b.refundStatus === "Refund_Pending" && amount > 0) {
                 pendingRefundCount += 1;
             }
-            if (b.payoutStatus === "Overdue") {
+            if (b.payoutStatus === "Overdue" &&
+                netAmt > 0 &&
+                amount > 0 &&
+                !["Canceled", "No_Show", "Expired"].includes(b.status)) {
                 overduePayoutCount += 1;
             }
             if (b.status === "Canceled" ||

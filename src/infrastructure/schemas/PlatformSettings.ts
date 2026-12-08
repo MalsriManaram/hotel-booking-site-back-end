@@ -1,7 +1,10 @@
 import mongoose from "mongoose";
 
 export type PlatformAiMode = "auto" | "minimal" | "full" | "off";
-export type PayoutReleaseRule = "after_cancel_cutoff" | "after_checkin";
+export type PayoutReleaseRule =
+  | "within_24h"
+  | "after_cancel_cutoff"
+  | "after_checkin";
 
 export interface PlatformBankDetails {
   bankName: string;
@@ -94,12 +97,18 @@ const platformSettingsSchema = new mongoose.Schema(
     },
     payoutReleaseRule: {
       type: String,
-      enum: ["after_cancel_cutoff", "after_checkin"],
-      default: "after_cancel_cutoff",
+      enum: ["within_24h", "after_cancel_cutoff", "after_checkin"],
+      default: "within_24h",
+    },
+    payoutCycleHours: {
+      type: Number,
+      default: 24,
+      min: 1,
+      max: 720,
     },
     payoutGraceDays: {
       type: Number,
-      default: 3,
+      default: 1,
       min: 1,
       max: 30,
     },
@@ -136,8 +145,9 @@ export async function getPlatformSettings() {
       bankDetails: { ...DEFAULT_BANK_DETAILS },
       paymentHoldHours: 12,
       freeCancellationDays: 7,
-      payoutReleaseRule: "after_cancel_cutoff",
-      payoutGraceDays: 3,
+      payoutReleaseRule: "within_24h",
+      payoutCycleHours: 24,
+      payoutGraceDays: 1,
     });
   } else if (
     !settings.bankDetails?.bankName &&
@@ -159,6 +169,7 @@ export async function getCachedPlatformSettings(): Promise<{
   paymentHoldHours: number;
   freeCancellationDays: number;
   payoutReleaseRule: PayoutReleaseRule;
+  payoutCycleHours: number;
   payoutGraceDays: number;
 }> {
   const src =
@@ -182,10 +193,13 @@ export async function getCachedPlatformSettings(): Promise<{
     paymentHoldHours: Math.max(1, Number(src.paymentHoldHours ?? 12)),
     freeCancellationDays: Math.max(0, Number(src.freeCancellationDays ?? 7)),
     payoutReleaseRule:
-      src.payoutReleaseRule === "after_checkin"
-        ? "after_checkin"
-        : "after_cancel_cutoff",
-    payoutGraceDays: Math.max(1, Number(src.payoutGraceDays ?? 3)),
+      src.payoutReleaseRule === "after_checkin" ||
+      src.payoutReleaseRule === "after_cancel_cutoff" ||
+      src.payoutReleaseRule === "within_24h"
+        ? (src.payoutReleaseRule as PayoutReleaseRule)
+        : "within_24h",
+    payoutCycleHours: Math.max(1, Number(src.payoutCycleHours ?? 24)),
+    payoutGraceDays: Math.max(1, Number(src.payoutGraceDays ?? 1)),
   };
 }
 

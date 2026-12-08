@@ -367,16 +367,20 @@ export const getPartnerDashboardStats = async (
       netEarnings += net;
       totalCommissionDeducted += commAmount;
 
-      const pStatus = b.payoutStatus || "Escrow_Held";
-      if (pStatus === "Paid_To_Hotel") {
-        payoutPaid += net;
-      } else if (pStatus === "Overdue") {
-        payoutOverdue += net;
-        payoutPayable += net;
-      } else if (pStatus === "Payable") {
-        payoutPayable += net;
-      } else if (pStatus === "Escrow_Held") {
-        payoutEscrow += net;
+      if (amount <= 0 || net <= 0) {
+        // $0 bookings never generate payable or overdue partner payouts
+      } else {
+        const pStatus = b.payoutStatus || "Escrow_Held";
+        if (pStatus === "Paid_To_Hotel") {
+          payoutPaid += net;
+        } else if (pStatus === "Overdue") {
+          payoutOverdue += net;
+          payoutPayable += net;
+        } else if (pStatus === "Payable") {
+          payoutPayable += net;
+        } else if (pStatus === "Escrow_Held") {
+          payoutEscrow += net;
+        }
       }
 
       if (
