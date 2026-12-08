@@ -38,12 +38,14 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.getPartnerDashboardStats = exports.togglePartnerHotelListing = exports.deletePartnerHotel = exports.updatePartnerHotel = exports.createPartnerHotel = exports.getPartnerHotels = void 0;
 const Hotel_1 = __importStar(require("../infrastructure/schemas/Hotel"));
+const PartnerProfile_1 = __importDefault(require("../infrastructure/schemas/PartnerProfile"));
 const Booking_1 = __importDefault(require("../infrastructure/schemas/Booking"));
 const not_found_error_1 = __importDefault(require("../domain/errors/not-found-error"));
 const validation_error_1 = __importDefault(require("../domain/errors/validation-error"));
 const forbidden_error_1 = __importDefault(require("../domain/errors/forbidden-error"));
 const hotel_1 = require("../domain/dtos/hotel");
 const embedding_1 = require("./embedding");
+const hotel_filters_1 = require("./hotel-filters");
 const booking_helpers_1 = require("./booking-helpers");
 const logger_1 = __importDefault(require("../infrastructure/logger"));
 const getPartnerHotels = async (req, res, next) => {
@@ -79,6 +81,12 @@ const createPartnerHotel = async (req, res, next) => {
         const tags = Array.isArray(data.tags)
             ? data.tags.map((t) => t.trim()).filter(Boolean)
             : [];
+        const partnerProfile = await PartnerProfile_1.default.findOne({ userId }).lean();
+        const resolvedPayoutBank = data.payoutBankDetails?.accountNumber
+            ? data.payoutBankDetails
+            : partnerProfile?.payoutBankDetails?.accountNumber
+                ? partnerProfile.payoutBankDetails
+                : data.payoutBankDetails;
         const created = await Hotel_1.default.create({
             name: data.name,
             location: data.location,
@@ -92,10 +100,12 @@ const createPartnerHotel = async (req, res, next) => {
             coordinates: data.coordinates ?? undefined,
             tags,
             ownerId: userId,
-            whatsappNumber: (data.whatsappNumber || "").replace(/[^0-9+]/g, ""),
-            contactEmail: data.contactEmail || "",
-            contactPhone: data.contactPhone || "",
-            payoutBankDetails: data.payoutBankDetails,
+            whatsappNumber: (data.whatsappNumber ||
+                partnerProfile?.whatsappNumber ||
+                "").replace(/[^0-9+]/g, ""),
+            contactEmail: data.contactEmail || partnerProfile?.contactEmail || "",
+            contactPhone: data.contactPhone || partnerProfile?.contactPhone || "",
+            payoutBankDetails: resolvedPayoutBank,
             approvalStatus: "pending",
             isListed: true,
             commissionRate: null,
@@ -143,19 +153,19 @@ const updatePartnerHotel = async (req, res, next) => {
         if (typeof updatePayload.whatsappNumber === "string") {
             updatePayload.whatsappNumber = updatePayload.whatsappNumber.replace(/[^0-9+]/g, "");
         }
-        if (existing.approvalStatus === "rejected") {
-            updatePayload.approvalStatus = "pending";
-            updatePayload.rejectionReason = "";
-        }
+        // Any edit to hotel details requires StayLux Admin re-verification before going live.
+        // (Live room availability & blackout blocks use separate endpoints and apply immediately.)
+        updatePayload.approvalStatus = "pending";
+        updatePayload.rejectionReason = "";
         const updated = await Hotel_1.default.findByIdAndUpdate(hotelId, updatePayload, {
             new: true,
         });
-        if (updated && updated.approvalStatus === "approved") {
-            (0, embedding_1.upsertHotelVector)(updated).catch((err) => logger_1.default.warn("Vector sync warning on updatePartnerHotel:", err?.message ?? err));
-        }
-        res
-            .status(200)
-            .json((0, Hotel_1.normalizeHotelDoc)(updated, { includePrivateContact: true }));
+        (0, hotel_filters_1.invalidateHotelFiltersCache)();
+        (0, embedding_1.removeHotelVector)(hotelId).catch((err) => logger_1.default.warn("Vector cleanup warning on updatePartnerHotel:", err?.message ?? err));
+        res.status(200).json({
+            ...(0, Hotel_1.normalizeHotelDoc)(updated, { includePrivateContact: true }),
+            verificationRequired: true,
+        });
     }
     catch (error) {
         next(error);

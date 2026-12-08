@@ -5,12 +5,14 @@ import Hotel, {
   normalizeHotelDoc,
   normalizeRoomTypes,
 } from "../infrastructure/schemas/Hotel";
+import PartnerProfile from "../infrastructure/schemas/PartnerProfile";
 import Booking from "../infrastructure/schemas/Booking";
 import NotFoundError from "../domain/errors/not-found-error";
 import ValidationError from "../domain/errors/validation-error";
 import ForbiddenError from "../domain/errors/forbidden-error";
 import { CreateHotelDTO, UpdateHotelDTO } from "../domain/dtos/hotel";
 import { removeHotelVector, upsertHotelVector } from "./embedding";
+import { invalidateHotelFiltersCache } from "./hotel-filters";
 import { syncBookingLifecycleStatuses } from "./booking-helpers";
 import logger from "../infrastructure/logger";
 
@@ -67,6 +69,14 @@ export const createPartnerHotel = async (
       ? data.tags.map((t) => t.trim()).filter(Boolean)
       : [];
 
+    const partnerProfile = await PartnerProfile.findOne({ userId }).lean();
+    const resolvedPayoutBank =
+      data.payoutBankDetails?.accountNumber
+        ? data.payoutBankDetails
+        : (partnerProfile as any)?.payoutBankDetails?.accountNumber
+        ? (partnerProfile as any).payoutBankDetails
+        : data.payoutBankDetails;
+
     const created = await Hotel.create({
       name: data.name,
       location: data.location,
@@ -80,10 +90,14 @@ export const createPartnerHotel = async (
       coordinates: data.coordinates ?? undefined,
       tags,
       ownerId: userId,
-      whatsappNumber: (data.whatsappNumber || "").replace(/[^0-9+]/g, ""),
-      contactEmail: data.contactEmail || "",
-      contactPhone: data.contactPhone || "",
-      payoutBankDetails: data.payoutBankDetails,
+      whatsappNumber: (
+        data.whatsappNumber ||
+        (partnerProfile as any)?.whatsappNumber ||
+        ""
+      ).replace(/[^0-9+]/g, ""),
+      contactEmail: data.contactEmail || (partnerProfile as any)?.contactEmail || "",
+      contactPhone: data.contactPhone || (partnerProfile as any)?.contactPhone || "",
+      payoutBankDetails: resolvedPayoutBank,
       approvalStatus: "pending",
       isListed: true,
       commissionRate: null,
@@ -150,24 +164,24 @@ export const updatePartnerHotel = async (
         ""
       );
     }
-    if (existing.approvalStatus === "rejected") {
-      updatePayload.approvalStatus = "pending";
-      updatePayload.rejectionReason = "";
-    }
+    // Any edit to hotel details requires StayLux Admin re-verification before going live.
+    // (Live room availability & blackout blocks use separate endpoints and apply immediately.)
+    updatePayload.approvalStatus = "pending";
+    updatePayload.rejectionReason = "";
 
     const updated = await Hotel.findByIdAndUpdate(hotelId, updatePayload, {
       new: true,
     });
 
-    if (updated && updated.approvalStatus === "approved") {
-      upsertHotelVector(updated).catch((err) =>
-        logger.warn("Vector sync warning on updatePartnerHotel:", err?.message ?? err)
-      );
-    }
+    invalidateHotelFiltersCache();
+    removeHotelVector(hotelId).catch((err) =>
+      logger.warn("Vector cleanup warning on updatePartnerHotel:", err?.message ?? err)
+    );
 
-    res
-      .status(200)
-      .json(normalizeHotelDoc(updated, { includePrivateContact: true }));
+    res.status(200).json({
+      ...normalizeHotelDoc(updated, { includePrivateContact: true }),
+      verificationRequired: true,
+    });
   } catch (error) {
     next(error);
   }

@@ -81,6 +81,7 @@ export const CreateHotelDTO = z.object({
     .optional(),
   isListed: z.boolean().optional(),
   commissionRate: z.coerce.number().min(0).max(50).nullable().optional(),
+  ownerId: z.string().trim().max(120).nullable().optional(),
 });
 
 export const UpdateHotelDTO = CreateHotelDTO.partial();

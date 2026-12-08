@@ -1,9 +1,13 @@
 import express from "express";
 import {
   getMyPartnerStatus,
+  getMyPartnerProfile,
+  updateMyPartnerProfile,
   claimPartnerRole,
   submitPartnerApplication,
+  createPartnerManuallyAdmin,
   getAllPartnerApplications,
+  getClerkPartnerUsers,
   reviewPartnerApplication,
   revokePartnerAccess,
   deleteMyPartnerProfile,
@@ -21,15 +25,25 @@ partnerRouter
   .get(isAuthenticated, getMyPartnerStatus)
   .delete(isAuthenticated, isHotelPartner, deleteMyPartnerProfile);
 partnerRouter
+  .route("/profile")
+  .get(isAuthenticated, isHotelPartner, getMyPartnerProfile)
+  .put(isAuthenticated, isHotelPartner, updateMyPartnerProfile);
+partnerRouter
   .route("/claim-partner-role")
   .post(isAuthenticated, claimPartnerRole);
 partnerRouter
   .route("/apply")
-  .post(partnerApplyLimiter, isAuthenticated, isHotelPartner, submitPartnerApplication);
+  .post(partnerApplyLimiter, isAuthenticated, submitPartnerApplication);
 
 partnerRouter
   .route("/admin")
   .get(isAuthenticated, isAdmin, getAllPartnerApplications);
+partnerRouter
+  .route("/admin/create")
+  .post(isAuthenticated, isAdmin, createPartnerManuallyAdmin);
+partnerRouter
+  .route("/admin/users")
+  .get(isAuthenticated, isAdmin, getClerkPartnerUsers);
 partnerRouter
   .route("/admin/:id/review")
   .patch(

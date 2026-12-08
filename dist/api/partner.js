@@ -16,14 +16,24 @@ partnerRouter
     .get(authentication_middleware_1.isAuthenticated, partner_1.getMyPartnerStatus)
     .delete(authentication_middleware_1.isAuthenticated, authorization_middleware_1.isHotelPartner, partner_1.deleteMyPartnerProfile);
 partnerRouter
+    .route("/profile")
+    .get(authentication_middleware_1.isAuthenticated, authorization_middleware_1.isHotelPartner, partner_1.getMyPartnerProfile)
+    .put(authentication_middleware_1.isAuthenticated, authorization_middleware_1.isHotelPartner, partner_1.updateMyPartnerProfile);
+partnerRouter
     .route("/claim-partner-role")
     .post(authentication_middleware_1.isAuthenticated, partner_1.claimPartnerRole);
 partnerRouter
     .route("/apply")
-    .post(partnerApplyLimiter, authentication_middleware_1.isAuthenticated, authorization_middleware_1.isHotelPartner, partner_1.submitPartnerApplication);
+    .post(partnerApplyLimiter, authentication_middleware_1.isAuthenticated, partner_1.submitPartnerApplication);
 partnerRouter
     .route("/admin")
     .get(authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, partner_1.getAllPartnerApplications);
+partnerRouter
+    .route("/admin/create")
+    .post(authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, partner_1.createPartnerManuallyAdmin);
+partnerRouter
+    .route("/admin/users")
+    .get(authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, partner_1.getClerkPartnerUsers);
 partnerRouter
     .route("/admin/:id/review")
     .patch((0, security_middleware_1.validateObjectId)("id"), authentication_middleware_1.isAuthenticated, authorization_middleware_1.isAdmin, partner_1.reviewPartnerApplication);

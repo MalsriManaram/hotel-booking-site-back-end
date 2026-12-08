@@ -76,5 +76,6 @@ exports.CreateHotelDTO = zod_1.z.object({
         .optional(),
     isListed: zod_1.z.boolean().optional(),
     commissionRate: zod_1.z.coerce.number().min(0).max(50).nullable().optional(),
+    ownerId: zod_1.z.string().trim().max(120).nullable().optional(),
 });
 exports.UpdateHotelDTO = exports.CreateHotelDTO.partial();
